@@ -1,0 +1,67 @@
+namespace app
+
+priv fn key(k: ui.EditKey) -> Act { Act.Key { key: k } }
+priv fn typed(mut e: Editor, text: str) { e.act(.Insert { text: text.clone() }, 10u64) }
+
+test "wraps at spaces, long words and line breaks" {
+    let t = "one two three\nabcdefghijklmno\n"
+    let l = wrap(t, 8u64)
+    let parts: Vec<str> = []
+    for x in l { parts.push(t[x.from..x.to].clone()) }
+    assert std.text.join(parts, "|") == "one two |three|abcdefgh|ijklmno|"
+    assert wrap("", 8u64).len() == 1u64
+}
+
+test "every position has one place and comes back" {
+    let t = "The pilot @Mara waits — é ünï 日本 in the fog.\n\nThen: go!"
+    let checked = 0u64
+    for cols in 1u64..30u64 {
+        let l = wrap(t, cols)
+        let at: u64 = 0u64
+        while at < t.len() {
+            let (row, col) = place(t, l, at)
+            assert offset(t, l, row, col) == at
+            at = t.next_grapheme(at)
+        }
+        let (row, col) = place(t, l, t.len())
+        assert offset(t, l, row, col) == t.len()
+        checked += 1u64
+    }
+    assert checked == 29u64
+}
+
+test "typing, selecting, deleting and undoing" {
+    let e = Editor.of("hello")
+    typed(mut e, " ")
+    typed(mut e, "w")
+    typed(mut e, "é")
+    assert e.text == "hello wé"
+    e.act(key(.Undo), 10u64)
+    assert e.text == "hello"
+    e.act(key(.Redo), 10u64)
+    e.act(key(.Delete { unit: .Grapheme, right: false }), 10u64)
+    assert e.text == "hello w"
+    e.act(key(.Move { unit: .Word, right: false, extend: true }), 10u64)
+    assert e.selected() == "w"
+    typed(mut e, "there")
+    assert e.text == "hello there"
+    e.act(key(.SelectAll), 10u64)
+    e.act(key(.Delete { unit: .Grapheme, right: false }), 10u64)
+    assert e.text == ""
+    e.act(key(.Delete { unit: .Grapheme, right: false }), 10u64)
+    e.act(key(.Undo), 10u64)
+    assert e.text == "hello there"
+}
+
+test "up and down keep the column" {
+    let e = Editor.of("abcdef\nab\nabcdef")
+    e.act(.Point { row: 0u64, col: 5u64, extend: false }, 20u64)
+    e.act(.Line { down: true, extend: false }, 20u64)
+    assert e.caret == 9u64
+    e.act(.Line { down: true, extend: false }, 20u64)
+    assert e.caret == 15u64
+    e.act(.Line { down: true, extend: false }, 20u64)
+    assert e.caret == e.text.len()
+    e.act(.Word { row: 1u64, col: 1u64 }, 20u64)
+    assert e.selected() == "ab"
+}

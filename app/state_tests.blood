@@ -1,0 +1,87 @@
+namespace app
+
+fn sample() -> State {
+    let s = State.new()
+    let cast = [Cast { id: "c1", tag: "@Mara", kind: "Character", prompt: "a pilot", count: 4u64 }, Cast { id: "c2", tag: "@Boat", kind: "Prop", prompt: "a ferry" }]
+    let scenes = [Scene { n: 1u64, seconds: "5", prompt: "fog", cast: ["@Mara"] }, Scene { n: 2u64, seconds: "6", prompt: "lamp" }]
+    let p = Project { slug: "a", title: "A", length: "30", studio: "anime", cast: cast.to_vec(), scenes: scenes.to_vec() }
+    receive(mut s, Event { t: "state", slug: "a", project: .Some(move p), studios: [Studio { id: "anime", label: "Anime", style: "Cel", video: "v1", image: "i1" }, Studio { id: "cine", label: "Cinema", style: "Film", video: "v2", image: "i2" }] })
+    s
+}
+
+priv fn typing(mut s: State, text: str) { update(mut s, .Edit { act: .Insert { text: text.clone() }, cols: 40u64 }) }
+
+test "delete sends the command and selects the neighbor" {
+    let s = sample()
+    assert s.cast_id == "c1"
+    update(mut s, .Delete)
+    assert s.out.len() == 1u64
+    assert s.out[0u64] == "{\"cmd\":\"delete_cast\",\"id\":\"c1\"}"
+    assert s.cast_id == "c2"
+    assert s.form.name.value == "Boat"
+}
+
+test "edits are saved when moving on, and bad ones keep you here" {
+    let s = sample()
+    typing(mut s, " \"x\"")
+    assert s.form.dirty
+    update(mut s, .PickCast { id: "c2" })
+    assert s.out[0u64] == "{\"cmd\":\"save_cast\",\"id\":\"c1\",\"tag\":\"Mara\",\"kind\":\"Character\",\"prompt\":\"a pilot \\\"x\\\"\",\"count\":4}"
+    update(mut s, .Edit { act: .Key { key: .SelectAll }, cols: 40u64 })
+    typing(mut s, "")
+    update(mut s, .PickCast { id: "c1" })
+    assert s.cast_id == "c2" && s.out.len() == 1u64
+    update(mut s, .Discard)
+    assert s.form.text.text == "a ferry" && !s.form.dirty
+}
+
+test "an old state does not undo newer typing" {
+    let s = sample()
+    typing(mut s, "!")
+    update(mut s, .Save)
+    let old = s.now.clone()
+    receive(mut s, move old)
+    assert s.form.text.text == "a pilot!"
+    let done = s.now.clone()
+    done.seen = 1u64
+    if done.project is .Some(p) {
+        let q2 = p.clone()
+        q2.cast[0u64].prompt = "a pilot!"
+        done.project = .Some(move q2)
+    }
+    receive(mut s, move done)
+    assert s.form.text.text == "a pilot!" && !s.form.dirty
+}
+
+test "choosing a studio brings its style and models" {
+    let s = sample()
+    update(mut s, .Show { tab: .Settings })
+    update(mut s, .Choose { what: .Studio })
+    update(mut s, .Chosen { value: "cine" })
+    assert s.form.style == "Film" && s.form.video == "v2" && s.form.dirty
+    update(mut s, .Save)
+    assert s.out[0u64].contains("\"video_model\":\"v2\"") && !s.out[0u64].contains("length")
+}
+
+test "answers, new cast and scene order" {
+    let s = sample()
+    receive(mut s, Event { t: "ask", id: "7", title: "Render?" })
+    update(mut s, .Close)
+    assert s.out[0u64] == "{\"cmd\":\"answer\",\"id\":\"7\",\"yes\":false}"
+    update(mut s, .NewCast)
+    update(mut s, .Submit)
+    assert s.dialog is .NewCast
+    s.fresh.name.set("mara")
+    typing(mut s, "someone")
+    update(mut s, .Submit)
+    assert s.dialog is .NewCast
+    s.fresh.name.set("Ines")
+    update(mut s, .Submit)
+    assert s.dialog is .None && s.out[1u64].contains("add_cast")
+    update(mut s, .Show { tab: .Scenes })
+    update(mut s, .Tag { tag: "@Boat" })
+    update(mut s, .MoveScene { by: 1i32 })
+    assert s.out[2u64].contains("[\"@Mara\",\"@Boat\"]") && s.out[3u64].contains("move_scene") && s.scene_n == 2u64
+    update(mut s, .MoveScene { by: 1i32 })
+    assert s.out.len() == 4u64
+}

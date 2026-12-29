@@ -1,0 +1,18 @@
+#!/bin/sh
+# Sets up what is missing, builds the app when its code changed, and opens it.
+set -e
+cd "$(dirname "$0")"
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+export BLOOD_STUDIO_ROOT="$PWD"
+[ -x .venv/bin/python ] || uv venv --python 3.13 .venv
+if [ ! -f .venv/studio-deps ] || [ engine/requirements.txt -nt .venv/studio-deps ]; then
+    uv pip install --compile-bytecode --python .venv/bin/python -r engine/requirements.txt
+    # Loading the native media libraries can take a while on a new Mac.
+    # Expose any import errors here, before the window starts its background worker.
+    printf '%s\n' "Preparing the Blood Studio video engine for this Mac…"
+    PYTHONPATH="$PWD/engine" .venv/bin/python -c 'import worker'
+    touch .venv/studio-deps
+fi
+mkdir -p build
+[ -x build/blood-studio ] && [ -z "$(find app workspace.blood -newer build/blood-studio -name '*.blood')" ] || blood build app.main -o ./build/blood-studio
+exec ./build/blood-studio "$@"

@@ -1,0 +1,202 @@
+namespace app
+
+/// Runs engine/worker.py, sends it commands and passes on what it reports.
+priv fn talk(root: str, offline: bool, commands: std.sync.Channel<str>, events: std.sync.Channel<Event>, stop: std.sync.Atomic<bool>) needs { std.sys.Process } {
+    let cmd = std.sys.command("$root/.venv/bin/python")
+    std.sys.arg(mut cmd, "$root/engine/worker.py")
+    if offline { std.sys.arg(mut cmd, "--offline") }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let failed = converse(mut child, commands, events, stop)
+        child.close_stdin()
+        if failed || !stop.load(.Acquire) {
+            child.abort()
+            let _ = events.try_send(Event { t: "toast", tone: "error", text: "The engine stopped. Quit and open Blood Studio again." })
+        } else {
+            let _ = child.close()?
+        }
+    } catch {
+        std.sys.IoError { .. } => { let _ = events.try_send(Event { t: "toast", tone: "error", text: "Could not start the engine. Run ./studio in $root to set it up." }) }
+    }
+}
+
+/// True when the worker went away.
+priv fn converse(mut child: std.sys.IoChild, commands: std.sync.Channel<str>, events: std.sync.Channel<Event>, stop: std.sync.Atomic<bool>) -> bool {
+    let got = std.bytes.Bytes.new()
+    let seen: u64 = 0u64
+    while true {
+        let ending = stop.load(.Acquire)
+        while commands.try_recv() is .Ok(json) {
+            try { child.write_all(std.bytes.of_str("$json\n"))? } catch { std.sys.IoError { .. } => return true }
+        }
+        if ending { return false }
+        try {
+            if child.read_stdout_within(mut got, 25_000_000u64)? == 0u64 { return true }
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return true }
+        }
+        while seen < got.len() {
+            if got.byte(seen) != 10u8 {
+                seen += 1u64
+                continue
+            }
+            let line = std.text.from_utf8_lossy(got.view_range(0u64, seen))
+            got.consume(seen + 1u64)
+            seen = 0u64
+            if parse(line) is .Some(e) { let _ = events.try_send(e.clone()) }
+        }
+    }
+    false
+}
+
+/// Every picture on the screen now.
+priv fn wanted(s: State) -> Vec<Thumb> {
+    let out: Vec<Thumb> = []
+    if s.now.project is .Some(p) {
+        for c in p.cast {
+            if c.thumb.path != "" { out.push(c.thumb.clone()) }
+            for x in c.variants { if x.thumb.path != "" { out.push(x.thumb.clone()) } }
+        }
+        for x in p.scenes { if x.thumb.path != "" { out.push(x.thumb.clone()) } }
+        if p.remake.left.path != "" { out.push(p.remake.left.clone()) }
+        if p.remake.right.path != "" { out.push(p.remake.right.clone()) }
+    }
+    out
+}
+
+/// Loads new pictures and lets go of the ones that left. True when anything changed.
+priv fn sync_pics(mut s: State, mut w: ui.Window) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let want = wanted(s)
+    let changed = false
+    let keep: Vec<Pic> = []
+    for x in s.pics {
+        let used = false
+        for t in want { if t.path == x.path { used = true } }
+        if used {
+            keep.push(x.clone())
+        } else {
+            w.release_image(x.id)
+            changed = true
+        }
+    }
+    for t in want {
+        let there = false
+        for x in keep { if x.path == t.path { there = true } }
+        if there { continue }
+        try {
+            let rgba = std.sys.Fs.read(t.path)?
+            if rgba.len() != t.w * t.h * 4u64 { continue }
+            keep.push(Pic { path: t.path.clone(), id: w.upload_image(rgba, t.w, t.h), w: t.w, h: t.h })
+            changed = true
+        } catch {
+            // A thumbnail can be replaced while the worker is saving. Retry on the next sync.
+            std.sys.IoError { .. } => continue
+        }
+    }
+    s.pics = move keep
+    changed
+}
+
+priv fn option(args: [str], name: str, other: str) -> str {
+    for i in 1u64..args.len() { if args[i - 1u64] == name { return args[i].clone() } }
+    other.clone()
+}
+
+/// Steps for checking the window without a person: `--steps scenes,delete,new`.
+priv fn step(mut s: State, name: str) {
+    match name {
+        "cast" => update(mut s, .Show { tab: .Cast })
+        "scenes" => update(mut s, .Show { tab: .Scenes })
+        "remake" => update(mut s, .Show { tab: .Remake })
+        "continuity" => update(mut s, .ToggleContinuity)
+        "settings" => update(mut s, .Show { tab: .Settings })
+        "new" => update(mut s, .New)
+        "newcast" => update(mut s, .NewCast)
+        "ideas" => update(mut s, .Suggest)
+        "delete" => update(mut s, .Delete)
+        "delete-project" => update(mut s, .DeleteProject)
+        "undo" => update(mut s, .Undo)
+        "add-scene" => update(mut s, .AddScene)
+        "studio" => update(mut s, .Choose { what: .Studio })
+        "video" => update(mut s, .Choose { what: .Video })
+        "type" => update(mut s, .Edit { act: .Insert { text: " Typed here." }, cols: 44u64 })
+        "focus" => update(mut s, .Focus { on: true })
+        "select" => update(mut s, .Edit { act: .Key { key: .Move { unit: .Word, right: false, extend: true } }, cols: 44u64 })
+        "save" => update(mut s, .Save)
+        _ => {}
+    }
+}
+
+/// Options: `--offline` skips the initial connection to Higgsfield. For checks: `--shot SECONDS` quits after that long
+/// (add `--headless-render FILE.png` to save the window), `--steps` as above, `--width W`, `--height H`.
+/// BLOOD_STUDIO_ROOT says where engine/ and .venv are.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let args = std.os.args()
+        let root = std.os.env("BLOOD_STUDIO_ROOT") ?? "."
+        let shot = std.num.parse_f64(option(args, "--shot", "0")) ?? 0.0
+        let wide = (std.num.parse_f64(option(args, "--width", "1440")) ?? 1440.0).to_f32()
+        let high = (std.num.parse_f64(option(args, "--height", "900")) ?? 900.0).to_f32()
+        let steps = option(args, "--steps", "").split(",")
+        let stepped: u64 = 0u64
+        let offline = args.contains("--offline")
+        let commands = std.sync.Channel.new<str>(0u64)
+        let events = std.sync.Channel.new<Event>(0u64)
+        let stop = std.sync.Atomic.new(false)
+        let s = State.new()
+        let ticked = std.perf.now_ns()
+        scope {
+            let a = fork { talk(root, offline, commands, events, stop) }
+            {
+                let r = ui.app.Runner.open<ui.app.Main, Msg>()
+                defer r.close()
+                while r.next(mut s,
+                    { s, mut sh =>
+                        sh.window(ui.app.MAIN, "Blood Studio", wide, high)
+                        let lively = !s.ready || s.now.working || s.sent > s.now.seen || !s.toasts.is_empty()
+                        sh.every(if lively { "fast" } else { "slow" }, std.time.millis(if lively { 60 } else { 400 }), .Poll)
+                        if shot > 0.0 { sh.every("shot", std.time.millis((shot * 1000.0).to_i64()), .Answer { yes: false }) }
+                        sh.on_quit(.Quit)
+                    },
+                    { _, s, mut v => draw(s, mut v) },
+                    { mut s, move msg, mut cmds =>
+                        if shot > 0.0 && msg is .Answer { .. } {
+                            cmds.quit()
+                            return
+                        }
+                        while events.try_recv() is .Ok(e) { receive(mut s, e.clone()) }
+                        let t = std.perf.now_ns()
+                        let _ = s.toasts.tick(((t - ticked) / 1_000_000u64).to_u32())
+                        ticked = t
+                        update(mut s, move msg)
+                        // One step for each state that has caught up.
+                        if s.ready && stepped < steps.len() && s.now.seen >= s.sent {
+                            step(mut s, steps[stepped])
+                            stepped += 1u64
+                        }
+                        for x in s.out { let _ = commands.try_send(x.clone()) }
+                        s.out = []
+                        if s.quit { cmds.quit() }
+                    }) {
+                    let changed = false
+                    r.with_window(ui.app.MAIN) { mut w =>
+                        changed = sync_pics(mut s, mut w)
+                        if s.copied is .Some(text) { let _ = w.clipboard_write(text) }
+                        s.copied = .None
+                        if s.paste {
+                            if w.clipboard_read() is .Some(text) { paste(mut s, text) }
+                            s.paste = false
+                            changed = true
+                        }
+                    }
+                    if changed { r.invalidate(ui.app.MAIN) }
+                }
+            }
+            stop.store(true, .Release)
+            a.join_ok()
+        }
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+        0u8
+    }
+}

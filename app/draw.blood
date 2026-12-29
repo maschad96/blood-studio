@@ -1,0 +1,823 @@
+namespace app
+
+/// The columns on both sides give way in a narrow window.
+priv fn side_w(all: f32) -> f32 { if all < 1100.0 { 172.0 } else { 232.0 } }
+priv fn edit_w(all: f32) -> f32 { std.num.clamp(all * 0.36, 320.0, 408.0) }
+const MONO: f32 = 12.5
+const LINE_H: f32 = 19.0
+
+priv fn rgb(x: u32) -> ui.Color { ui.Color.from_rgb(x, 1.0) }
+priv fn deep() -> ui.Color { rgb(0x0C0B0Du32) }
+priv fn back() -> ui.Color { rgb(0x121114u32) }
+priv fn panel() -> ui.Color { rgb(0x19181Cu32) }
+priv fn raised() -> ui.Color { rgb(0x232127u32) }
+priv fn edge() -> ui.Color { rgb(0x2C2A31u32) }
+priv fn dim() -> ui.Color { rgb(0x9A96A1u32) }
+priv fn bright() -> ui.Color { rgb(0xF1EFF3u32) }
+priv fn red() -> ui.Color { rgb(0xE5383Bu32) }
+priv fn green() -> ui.Color { rgb(0x4CC38Au32) }
+priv fn amber() -> ui.Color { rgb(0xF2B84Bu32) }
+
+priv fn words(mut v: ui.View<Msg>, size: f32, face: u8, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, face) })
+}
+
+/// Cuts text to at most `rows` lines of `w` points.
+priv fn clip(mut v: ui.View<Msg>, text: str, size: f32, w: f32, rows: u64) -> str {
+    let f = ui.Font.sized(size, ui.FACE_REGULAR)
+    let flat = text.replace("\n", " ")
+    let room = w * rows.to_f32() * 0.94
+    if v.measure_text(flat, f) <= room { return flat }
+    let lo: u64 = 0u64
+    let hi = flat.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if v.measure_text(flat[0u64..flat.floor_char_boundary(mid)].clone(), f) <= room { lo = mid } else { hi = mid }
+    }
+    "${flat[0u64..flat.floor_char_boundary(lo)].trim()}…"
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, on: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled: !on }, .Dark, move msg)
+}
+
+priv fn wide_button(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, on: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Md, disabled: !on, fill: true }, .Dark, move msg)
+}
+
+priv fn caption(mut v: ui.View<Msg>, key: str, text: str) { v.text(key, text, words(mut v, 11.0, ui.FACE_MEDIUM, dim())) }
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) {
+    v.text_box(key, text, .Fill, .Hug, words(mut v, 12.0, ui.FACE_REGULAR, ink))
+}
+
+/// A picture that fits a box, centered on black. Without one, says why.
+priv fn picture(mut v: ui.View<Msg>, s: State, key: str, t: Thumb, w: f32, h: f32, empty: str) {
+    let box = v.style(ui.Style { bg: .Some(deep()), radius: 7.0, clip_children: true })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: box }) { mut v =>
+        let found = false
+        for x in s.pics {
+            if x.path == t.path && !found {
+                found = true
+                let scale = std.num.min(w / x.w.to_f32(), h / x.h.to_f32())
+                v.image_styled("image", ui.Size { w: x.w.to_f32() * scale, h: x.h.to_f32() * scale }, x.id, v.style(ui.Style { radius: 7.0 }))
+            }
+        }
+        if !found { v.text("empty", empty, words(mut v, 12.0, ui.FACE_REGULAR, dim())) }
+    }
+}
+
+// ---- the multi-line editor ----------------------------------------------------------------------
+
+priv fn respond(move e: ui.InputEvent, cols: u64, advance: f32, dragging: bool) -> ui.Reply<Msg> {
+    let row = std.num.max((e.y - 9.0) / LINE_H, 0.0).to_u64()
+    let col = std.num.max((e.x - 10.0) / advance + 0.5, 0.0).to_u64()
+    match e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if clicks == 2u32 { return .Send(.Edit { act: .Word { row, col }, cols }) }
+            if clicks == 3u32 { return .Send(.Edit { act: .Key { key: .SelectAll }, cols }) }
+            .Send(.Edit { act: .Point { row, col, extend: e.mods.shift }, cols })
+        }
+        .Move => if dragging { .Send(.Edit { act: .Point { row, col, extend: true }, cols }) } else { .Pass }
+        .Up { .. } => .Send(.Drag { on: false })
+        .Focus => .Send(.Focus { on: true })
+        .Blur => .Send(.Focus { on: false })
+        .Text { text } => .Send(.Edit { act: .Insert { text: text.clone() }, cols })
+        .Key { key, .. } => {
+            let shift = e.mods.shift
+            let plain = !e.mods.cmd && !e.mods.ctrl && !e.mods.opt
+            if plain {
+                match key {
+                    .Enter => return .Send(.Edit { act: .Insert { text: "\n" }, cols })
+                    .Space => return .Send(.Edit { act: .Insert { text: " " }, cols })
+                    .Up => return .Send(.Edit { act: .Line { down: false, extend: shift }, cols })
+                    .Down => return .Send(.Edit { act: .Line { down: true, extend: shift }, cols })
+                    _ => {}
+                }
+            }
+            match ui.edit_key(key, e.mods) {
+                .Pass => .Pass
+                .Copy => .Send(.Copy { cut: false })
+                .Cut => .Send(.Copy { cut: true })
+                .Paste => .Send(.Paste)
+                k => .Send(.Edit { act: .Key { key: k }, cols })
+            }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn text_editor(mut v: ui.View<Msg>, key: str, label: str, e: Editor, w: f32, rows: u64, s: State, front: bool) {
+    let font = ui.Font.sized(MONO, ui.FACE_MONO)
+    let advance = std.num.max(v.measure_text("0000000000", font) / 10.0, 1.0)
+    let cols = std.num.max((w - 20.0) / advance, 4.0).to_u64()
+    let lines = wrap(e.text, cols)
+    let tall = std.num.max(lines.len(), rows).to_f32() * LINE_H + 18.0
+    // Only the editor in front has the caret.
+    let on = s.focused && front && s.choosing is .None && s.asks.len() == 0u64
+    let box = v.style(ui.Style { bg: .Some(deep()), radius: 7.0 }.with_border(1.0, if on { red() } else { edge() }))
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: tall }, style: box }) { mut v =>
+        let (from, to) = (e.from(), e.to())
+        for i in 0u64..lines.len() {
+            let l = lines[i]
+            let y = 9.0 + i.to_f32() * LINE_H
+            if from < to && from <= l.to && to > l.from {
+                let x0 = width(e.text, l.from, std.num.max(from, l.from)).to_f32() * advance
+                let x1 = width(e.text, l.from, std.num.min(to, l.to)).to_f32() * advance + (if to > l.to { 4.0 } else { 0.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(10.0 + x0, y, x1 - x0, LINE_H), fill: rgb(0x5A2328u32) })
+            }
+        }
+        for i in 0u64..lines.len() {
+            let l = lines[i]
+            if l.to > l.from {
+                let _ = v.paint_text(e.text[l.from..l.to].clone(), ui.PaintText { at: ui.Rect.new(10.0, 9.0 + i.to_f32() * LINE_H + 1.5, w, LINE_H), color: bright(), font })
+            }
+        }
+        if on {
+            let (row, col) = place(e.text, lines, e.caret)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(10.0 + col.to_f32() * advance - 0.75, 9.0 + row.to_f32() * LINE_H + 1.0, 1.5, LINE_H - 2.0), fill: bright() })
+        }
+        v.describe(0u8, label)
+    }
+    let dragging = s.dragging
+    v.on_input { move ev => respond(move ev, cols, advance, dragging) }
+}
+
+/// A one-line field. An empty one shows its hint dimmed.
+priv fn line_field(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, send: |move ui.FieldChange| -> Msg) {
+    let id = v.scope_id().child(key)
+    let ink = if f.value == "" { rgb(0x5F5B66u32) } else { bright() }
+    let st = v.style(ui.Style { bg: .Some(deep()), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(ink), caret_ink: .Some(bright()), focus_for: id }.with_border(1.0, edge()))
+    v.text_field(key, hint, f, ui.FieldSpec { style: st }) { move c => send(move c) }
+}
+
+// ---- forms --------------------------------------------------------------------------------------
+
+priv fn kinds(mut v: ui.View<Msg>, s: State, f: Form, w: f32) {
+    let at: u64 = 0u64
+    for i in 0u64..s.now.kinds.len() { if s.now.kinds[i] == f.kind { at = i } }
+    let names = s.now.kinds.clone()
+    ui.kit.segments(mut v, "kind", names, at, w, .Dark) { i => Msg.Kind { kind: names[i].clone() } }
+}
+
+/// A setting that opens a list.
+priv fn chooser(mut v: ui.View<Msg>, s: State, f: Form, what: Setting, name: str, key: str) {
+    let value = f.setting(what)
+    let label = value.clone()
+    for x in options(s, what) { if x.id == value { label = x.label.clone() } }
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        caption(mut v, "caption", name)
+        let st = v.style(ui.Style { bg: .Some(deep()), hover_bg: .Some(raised()), radius: 7.0, pad: ui.Insets.xy(10.0, 7.0), color: .Some(bright()), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }.with_border(1.0, edge()))
+        v.button_box("open", if label == "" { "Choose…" } else { label }, .Fill, .Fixed { pt: 32.0 }, st, .Choose { what })
+    }
+}
+
+priv fn save_row(mut v: ui.View<Msg>, s: State) {
+    v.row("save", ui.Box { gap: 8.0 }) { mut v =>
+        wide_button(mut v, "discard", "Discard", .Secondary, s.form.dirty, .Discard)
+        wide_button(mut v, "save", if s.form.dirty { "Save" } else { "Saved" }, if s.form.dirty { .Primary } else { .Secondary }, s.form.dirty, .Save)
+    }
+}
+
+/// The scrolling panel on the right.
+priv fn side_panel(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let outer = v.style(ui.Style { bg: .Some(panel()) })
+    let inner = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.col(key, ui.Box { w: .Fixed { pt: edit_w(v.vp().w) }, h: .Fill, style: outer }) { mut v =>
+        v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
+            v.col("inside", ui.Box { gap: 14.0, style: inner }) { mut v => body(mut v) }
+        }
+    }
+}
+
+priv fn cast_panel(mut v: ui.View<Msg>, s: State, c: Cast) {
+    // Width inside the panel.
+    let in_w = edit_w(v.vp().w) - 40.0
+    let f = s.form
+    let idle = c.busy == ""
+    side_panel(mut v, "edit") { mut v =>
+        picture(mut v, s, "main", c.thumb, in_w, in_w * 0.5625, if idle { "No image yet" } else { "${c.busy}…" })
+        if c.reference != "" {
+            v.row("ref", ui.Box { align: .Center }) { mut v =>
+                caption(mut v, "caption", "Source frame at ${c.reference}")
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                button(mut v, "open", "Open", .Ghost, true, .Do { json: "{\"cmd\":\"open\",\"what\":\"cast\",\"id\":${q(c.id)}}" })
+            }
+        }
+        if c.variants.len() > 0u64 {
+            v.row("strip_head", ui.Box { align: .Center }) { mut v =>
+                caption(mut v, "caption", if in_w < 330.0 { "Images" } else { "Pick the image to use" })
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                button(mut v, "open", "Open", .Ghost, true, .Do { json: "{\"cmd\":\"open\",\"what\":\"cast\",\"id\":${q(c.id)}}" })
+                button(mut v, "drop", "Delete image", .Ghost, idle, .Do { json: "{\"cmd\":\"delete_variant\",\"id\":${q(c.id)},\"index\":${c.picked}}" })
+            }
+            let per: u64 = 4u64
+            let w = (in_w - 24.0) / 4.0
+            for r in 0u64..(c.variants.len() + per - 1u64) / per {
+                v.row_at("strip", r, ui.Box { gap: 8.0 }) { mut v =>
+                    for i in r * per..std.num.min(c.variants.len(), (r + 1u64) * per) {
+                        let x = c.variants[i]
+                        v.col_at("variant", x.index, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 52.0 }, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.all(2.0) }.with_border(2.0, if x.index == c.picked { red() } else { ui.Color.clear() })) }) { mut v =>
+                            v.on_click(.Do { json: "{\"cmd\":\"pick\",\"id\":${q(c.id)},\"index\":${x.index}}" })
+                            picture(mut v, s, "image", x.thumb, w - 4.0, 48.0, "${x.index}")
+                        }
+                    }
+                }
+            }
+        }
+        if c.error != "" { note(mut v, "error", c.error, rgb(0xFF8A8Cu32)) }
+        v.row("make", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            wide_button(mut v, "generate", if !idle { "${c.busy}…" } else if c.variants.len() > 0u64 { "Generate again" } else { "Generate" }, .Primary, idle, .Do { json: "{\"cmd\":\"generate_cast\",\"ids\":[${q(c.id)}]}" })
+            wide_button(mut v, "approve", if c.approved { "Approved ✓" } else { "Approve" }, .Secondary, idle && c.variants.len() > 0u64, .Do { json: command_id("approve_cast", c.id) })
+        }
+        caption(mut v, "name_label", "Name")
+        line_field(mut v, "name", "Name", f.name) { move x => Msg.Name { change: move x } }
+        kinds(mut v, s, f, in_w)
+        caption(mut v, "text_label", "What it looks like")
+        text_editor(mut v, "text", "What it looks like", f.text, in_w, 6u64, s, s.dialog is .None)
+        v.row("count", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("label", "Images to generate", words(mut v, 13.0, ui.FACE_REGULAR, bright()))
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "less", "−", .Secondary, f.count > 1u64, .Count { by: -1i32 })
+            v.text("n", "${f.count}", words(mut v, 13.0, ui.FACE_SEMIBOLD, bright()))
+            button(mut v, "more", "+", .Secondary, f.count < 8u64, .Count { by: 1i32 })
+        }
+        save_row(mut v, s)
+        v.row("last", ui.Box { gap: 8.0 }) { mut v =>
+            if c.kind != "Character" { wide_button(mut v, "use", if c.used { "Stop using" } else { "Use in scenes" }, .Secondary, true, .Do { json: command_id("use_cast", c.id) }) }
+            wide_button(mut v, "delete", "Delete ${clip(mut v, c.tag, 13.0, 130.0, 1u64)}", .Danger, idle, .Delete)
+        }
+    }
+}
+
+priv fn scene_panel(mut v: ui.View<Msg>, s: State, p: Project, x: Scene) {
+    // Width inside the panel.
+    let in_w = edit_w(v.vp().w) - 40.0
+    let f = s.form
+    let idle = x.busy == ""
+    let id = "\"n\":${x.n}"
+    side_panel(mut v, "edit") { mut v =>
+        picture(mut v, s, "main", x.thumb, in_w, in_w * 0.5625, if idle { "Not rendered yet" } else { "${x.busy}…" })
+        if x.original { note(mut v, "original", "The original shot. Not rendered yet.", dim()) }
+        if x.error != "" { note(mut v, "error", x.error, rgb(0xFF8A8Cu32)) }
+        if x.stale { note(mut v, "stale", "This scene changed after it was rendered. Render it again to see the change.", amber()) }
+        v.row("make", ui.Box { gap: 8.0 }) { mut v =>
+            wide_button(mut v, "play", "Play", .Secondary, x.draft || x.r#final, .Do { json: "{\"cmd\":\"open\",\"what\":\"scene\",$id}" })
+            wide_button(mut v, "draft", if !idle { "${x.busy}…" } else if x.draft { "Draft again" } else { "Render draft" }, if x.approved { .Secondary } else { .Primary }, idle, .Do { json: "{\"cmd\":\"render\",$id,\"final\":false}" })
+        }
+        v.row("finish", ui.Box { gap: 8.0 }) { mut v =>
+            wide_button(mut v, "approve", if x.approved { "Approved ✓" } else { "Approve draft" }, .Secondary, x.draft && idle, .Do { json: command_n("approve_scene", x.n) })
+            wide_button(mut v, "final", if x.r#final { "Final again" } else { "Render final" }, if x.approved { .Primary } else { .Secondary }, x.approved && idle, .Do { json: "{\"cmd\":\"render\",$id,\"final\":true}" })
+        }
+        caption(mut v, "text_label", "What happens")
+        text_editor(mut v, "text", "What happens", f.text, in_w, 7u64, s, s.dialog is .None)
+        caption(mut v, "length_label", "Length in seconds")
+        line_field(mut v, "length", "Length in seconds", f.length) { move c => Msg.Length { change: move c } }
+        caption(mut v, "cast_label", "Cast in this scene")
+        if p.cast.len() == 0u64 { note(mut v, "nobody", "This project has no cast yet.", dim()) }
+        for c in p.cast {
+            ui.kit.checkbox(mut v, "in-${c.id}", c.tag, if has(f.tags, c.tag) { .Checked } else { .Unchecked }, .Tag { tag: c.tag.clone() }, .Dark)
+        }
+        save_row(mut v, s)
+        v.row("order", ui.Box { gap: 8.0 }) { mut v =>
+            wide_button(mut v, "up", "Move up", .Secondary, x.n > 1u64, .MoveScene { by: -1i32 })
+            wide_button(mut v, "down", "Move down", .Secondary, x.n < p.scenes.len(), .MoveScene { by: 1i32 })
+        }
+        wide_button(mut v, "delete", "Delete scene ${x.n}", .Danger, idle, .Delete)
+    }
+}
+
+// ---- pages --------------------------------------------------------------------------------------
+
+priv fn empty(mut v: ui.View<Msg>, title: str, text: str, label: str, on: bool, move msg: Msg, other: str, move also: Msg) {
+    v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        v.text("title", title, words(mut v, 17.0, ui.FACE_SEMIBOLD, bright()))
+        v.text("text", text, words(mut v, 13.0, ui.FACE_REGULAR, dim()))
+        v.row("do", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            button(mut v, "main", label, .Primary, on, move msg)
+            if other != "" { button(mut v, "also", other, .Secondary, true, move also) }
+        }
+    }
+}
+
+priv fn cast_page(mut v: ui.View<Msg>, s: State, p: Project, w: f32) {
+    if p.cast.len() == 0u64 {
+        if p.busy != "" {
+            empty(mut v, "${p.busy}…", "Cast members will appear here when ready.", "Add cast", false, .NewCast, "", .Nothing)
+        } else {
+            empty(mut v, "No cast yet", "Add the people, places and things your film needs.", "Add cast", true, .NewCast, "Write a storyboard", .Do { json: command("storyboard") })
+        }
+        return
+    }
+    let per = std.num.max((w - 28.0) / 212.0, 1.0).to_u64()
+    let cw = (w - 40.0 - 12.0 * (per - 1u64).to_f32()) / per.to_f32()
+    let inner = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.scroll("cards", ui.Box { h: .Fill }) { mut v =>
+        v.col("inside", ui.Box { gap: 12.0, style: inner }) { mut v =>
+            for r in 0u64..(p.cast.len() + per - 1u64) / per {
+                v.row_at("row", r, ui.Box { gap: 12.0 }) { mut v =>
+                    for i in r * per..std.num.min(p.cast.len(), (r + 1u64) * per) {
+                        let c = p.cast[i]
+                        let on = c.id == s.cast_id
+                        let st = v.style(ui.Style { bg: .Some(if on { raised() } else { panel() }), hover_bg: .Some(raised()), radius: 10.0, pad: ui.Insets.all(8.0), opacity: if c.used { 1.0 } else { 0.55 } }.with_border(1.5, if on { red() } else { edge() }))
+                        v.col(c.id, ui.Box { w: .Fixed { pt: cw }, gap: 8.0, style: st }) { mut v =>
+                            v.on_click(.PickCast { id: c.id.clone() })
+                            picture(mut v, s, "image", c.thumb, cw - 16.0, (cw - 16.0) * 0.5625, if c.busy != "" { "${c.busy}…" } else { "No image yet" })
+                            v.row("name", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                v.text("tag", clip(mut v, c.tag, 13.0, cw - 110.0, 1u64), words(mut v, 13.0, ui.FACE_SEMIBOLD, bright()))
+                                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                                if c.busy != "" { ui.kit.badge(mut v, "state", c.busy, .Warn, .Dark) } else if c.error != "" { ui.kit.badge(mut v, "state", "Failed", .Danger, .Dark) } else if c.approved { ui.kit.badge(mut v, "state", "Approved", .Ok, .Dark) } else { ui.kit.badge(mut v, "state", c.kind, .Neutral, .Dark) }
+                            }
+                            let where = if !c.used { "Not used" } else if c.scenes == 1u64 { "In 1 scene" } else { "In ${c.scenes} scenes" }
+                            v.text("where", if c.reference == "" { where } else { "Frame ${c.reference}  ·  $where" }, words(mut v, 11.5, ui.FACE_REGULAR, dim()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn scenes_page(mut v: ui.View<Msg>, s: State, p: Project, w: f32) {
+    if p.scenes.len() == 0u64 {
+        empty(mut v, if p.busy != "" { "${p.busy}…" } else { "No scenes yet" }, "A storyboard turns the idea in Settings into cast and scenes. It costs no credits.", "Write a storyboard", p.busy == "", .Do { json: command("storyboard") }, "Add a scene", .AddScene)
+        return
+    }
+    let inner = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        v.col("inside", ui.Box { gap: 8.0, style: inner }) { mut v =>
+            if p.remake.enabled {
+                note(mut v, "remake", "Scenes use a still from each shot. Open Remake to follow the moving footage at ${p.remake.fps}.", dim())
+            }
+            for x in p.scenes {
+                let on = x.n == s.scene_n
+                let st = v.style(ui.Style { bg: .Some(if on { raised() } else { panel() }), hover_bg: .Some(raised()), radius: 10.0, pad: ui.Insets.all(8.0) }.with_border(1.5, if on { red() } else { edge() }))
+                v.row_at("scene", x.n, ui.Box { gap: 14.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(.PickScene { n: x.n })
+                    picture(mut v, s, "image", x.thumb, 142.0, 80.0, if x.busy != "" { "${x.busy}…" } else { "${x.n}" })
+                    v.col("words", ui.Box { gap: 5.0 }) { mut v =>
+                        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("n", "Scene ${x.n}", words(mut v, 13.0, ui.FACE_SEMIBOLD, bright()))
+                            v.text("when", if w < 560.0 { "${x.seconds} s" } else { "${x.window}, ${x.seconds} s" }, words(mut v, 12.0, ui.FACE_REGULAR, dim()))
+                            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                            if x.busy != "" { ui.kit.badge(mut v, "state", x.busy, .Warn, .Dark) } else if x.error != "" { ui.kit.badge(mut v, "state", "Failed", .Danger, .Dark) } else if x.stale { ui.kit.badge(mut v, "state", "Changed since render", .Warn, .Dark) } else if x.r#final { ui.kit.badge(mut v, "state", "Final", .Ok, .Dark) } else if x.approved { ui.kit.badge(mut v, "state", "Draft approved", .Ok, .Dark) } else if x.draft { ui.kit.badge(mut v, "state", "Draft", .Link, .Dark) } else if x.original { ui.kit.badge(mut v, "state", "Original", .Neutral, .Dark) }
+                        }
+                        let tw = std.num.max(w - 246.0, 80.0)
+                        v.text_box("text", if x.prompt == BLANK { "Nothing written yet" } else { clip(mut v, x.prompt, 12.5, tw, 2u64) }, .Fill, .Fixed { pt: 34.0 }, words(mut v, 12.5, ui.FACE_REGULAR, rgb(0xC9C5CFu32)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn open_movie(what: str) -> Msg {
+    .Do { json: "{\"cmd\":\"open\",\"what\":${q(what)}}" }
+}
+
+priv fn step_frame(delta: i32) -> Msg { .Do { json: "{\"cmd\":\"scrub\",\"delta\":$delta}" } }
+
+priv fn continuity_controls(mut v: ui.View<Msg>, s: State, r: Remake, idle: bool, w: f32) {
+    if r.prop_warning != "" && r.frames > 1u64 && r.prop_frame > 0u64 {
+        v.row("check", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("risk", r.prop_warning, words(mut v, 13.0, ui.FACE_MEDIUM, amber()))
+            button(mut v, "review", "Review", .Secondary, idle, .Do { json: "{\"cmd\":\"scrub\",\"position\":${(r.prop_frame.to_f32() - 1.0) / (r.frames.to_f32() - 1.0)}}" })
+        }
+    }
+    let can_edit = r.shot_key != ""
+    if !can_edit && r.correction == "" { return }
+    v.row("continuity", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if can_edit {
+            button(mut v, "toggle", if s.continuity { "Done" } else { "Continuity…" }, .Secondary, idle, .ToggleContinuity)
+        }
+        if r.correction != "" {
+            let label = if r.on_correction && r.traced { "Hidden by trace" } else { "Correction" }
+            v.text("range", "$label  ·  ${r.correction}", words(mut v, 12.0, ui.FACE_MEDIUM, if r.on_correction && !r.traced { green() } else { dim() }))
+            if !r.on_correction && r.frames > 1u64 && r.correction_frame > 0u64 {
+                button(mut v, "view", "View", .Ghost, idle, .Do { json: "{\"cmd\":\"scrub\",\"position\":${(r.correction_frame.to_f32() - 1.0) / (r.frames.to_f32() - 1.0)}}" })
+            }
+        } else if r.direction != "" {
+            caption(mut v, "saved", "Action note saved for this shot")
+        }
+    }
+    if s.continuity && can_edit {
+        note(mut v, "guide", "Describe who holds each object and how it moves. Studio sends this note with new drafts of this shot.", bright())
+        text_editor(mut v, "direction", "Action note", s.form.text, w, 2u64, s, s.dialog is .None)
+        v.row("apply", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let clear = s.form.dirty && s.form.text.text.trim() == ""
+            button(mut v, "save", if clear { "Clear note" } else { "Save note" }, .Primary, idle && s.form.dirty, .Save)
+            if s.form.dirty { button(mut v, "revert", "Discard", .Ghost, idle, .Discard) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if r.on_correction {
+                button(mut v, "remove", "Remove correction…", .Secondary, idle, .Do { json: "{\"cmd\":\"correct\",\"key\":${q(r.shot_key)},\"frame\":${r.frame},\"remove\":true}" })
+            } else {
+                button(mut v, "import", "Add correction…", .Secondary, idle && !r.traced, .Do { json: "{\"cmd\":\"correct\",\"key\":${q(r.shot_key)},\"frame\":${r.frame}}" })
+            }
+        }
+        note(mut v, "local", "For this render, add a transparent movie starting at the current frame. Studio uses one drawing per frame and updates matching exports locally.", dim())
+    }
+}
+
+priv fn remake_page(mut v: ui.View<Msg>, s: State, p: Project, w: f32) {
+    let r = p.remake
+    let ready = r.quality != ""
+    let idle = p.busy == ""
+    let inside = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    let full = w - 40.0
+    let half = (full - 14.0) * 0.5
+    let h = std.num.min(half * 0.5625, 440.0)
+    let card = v.style(ui.Style { bg: .Some(panel()), radius: 10.0, pad: ui.Insets.all(16.0) })
+    v.scroll("remake", ui.Box { h: .Fill }) { mut v =>
+        v.col("inside", ui.Box { gap: 16.0, style: inside }) { mut v =>
+            v.row("summary", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("name", "${r.style}", words(mut v, 17.0, ui.FACE_SEMIBOLD, bright()))
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                v.text("rate", "${p.length} s  ·  ${r.fps}", words(mut v, 12.0, ui.FACE_REGULAR, dim()))
+            }
+            v.row("frames", ui.Box { gap: 14.0 }) { mut v =>
+                v.col("original", ui.Box { w: .Fixed { pt: half }, gap: 8.0 }) { mut v =>
+                    caption(mut v, "label", "Original")
+                    picture(mut v, s, "source", r.left, half, h, "Reading footage…")
+                }
+                v.col("result", ui.Box { w: .Fixed { pt: half }, gap: 8.0 }) { mut v =>
+                    let label = if r.method != "" { r.method } else { "Remake" }
+                    caption(mut v, "label", if ready { "$label  ·  ${r.quality}" } else { "Higgsfield Seedance 2.5" })
+                    picture(mut v, s, "take", r.right, half, h, if ready { "Reading remake…" } else if !idle { "${p.busy}…" } else if r.repair_key != "" { "Waiting for animation" } else { "Your 480p draft will appear here" })
+                }
+            }
+            if r.repair_key != "" {
+                v.col("repair", ui.Box { gap: 8.0, style: card }) { mut v =>
+                    let status = if r.pending != "" { "Missing animation" } else { "Replace section" }
+                    v.text("heading", "$status  ·  ${r.repair_frames}", words(mut v, 14.0, ui.FACE_SEMIBOLD, amber()))
+                    note(mut v, "reason", r.repair_note, bright())
+                    v.row("options", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        button(mut v, "import", "Add animation…", .Primary, idle, .Do { json: "{\"cmd\":\"repair\",\"key\":\"${r.repair_key}\"}" })
+                        if r.repair_trace {
+                            button(mut v, "filter", "Use source filter…", .Secondary, idle, .Do { json: "{\"cmd\":\"repair\",\"key\":\"${r.repair_key}\",\"trace\":true}" })
+                        }
+                    }
+                    note(mut v, "hint", "Choose a video of just this section. Studio keeps the project soundtrack and saves a separate cut.", dim())
+                }
+            }
+            if ready {
+                if r.frame > 0u64 {
+                    ui.kit.slider(mut v, "playhead", "Frame", r.frame.to_f32(), ui.kit.SliderSpec { width: full, min: 1.0, max: r.frames.to_f32(), step: 1.0 }, .Dark) { n =>
+                        Msg.Do { json: "{\"cmd\":\"scrub\",\"position\":${(n - 1.0) / (r.frames.to_f32() - 1.0)}}" }
+                    }
+                    v.row("time", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        button(mut v, "back", "−1 s", .Ghost, r.frame > 1u64, .Do { json: "{\"cmd\":\"scrub\",\"seconds\":-1}" })
+                        button(mut v, "prev", "−1 frame", .Secondary, r.frame > 1u64, step_frame(-1))
+                        v.spacer("a", .Fill, .Fixed { pt: 1.0 })
+                        v.text("frame", "Frame ${r.frame} of ${r.frames}   ·   ${r.time}", words(mut v, 12.0, ui.FACE_MEDIUM, bright()))
+                        v.spacer("b", .Fill, .Fixed { pt: 1.0 })
+                        button(mut v, "next", "+1 frame", .Secondary, r.frame < r.frames, step_frame(1))
+                        button(mut v, "ahead", "+1 s", .Ghost, r.frame < r.frames, .Do { json: "{\"cmd\":\"scrub\",\"seconds\":1}" })
+                    }
+                }
+                v.row("play", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    button(mut v, "compare", "Play side by side", .Primary, idle, open_movie("compare"))
+                    if r.draft { button(mut v, "draft", "Play 480p", .Secondary, true, open_movie("draft")) }
+                    if r.r#final { button(mut v, "final", "Play 1080p", .Secondary, true, open_movie("final")) }
+                    button(mut v, "source", "Play original", .Ghost, true, open_movie("source"))
+                }
+                if r.shot > 0u64 {
+                    v.col("motion", ui.Box { gap: 8.0, style: card }) { mut v =>
+                        v.row("shots", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            button(mut v, "previous", "‹", .Secondary, r.shot > 1u64, .Do { json: "{\"cmd\":\"scrub\",\"shot\":${r.shot - 1u64}}" })
+                            v.text("name", r.shot_name, words(mut v, 12.0, ui.FACE_MEDIUM, bright()))
+                            button(mut v, "next", "›", .Secondary, r.shot < r.shots, .Do { json: "{\"cmd\":\"scrub\",\"shot\":${r.shot + 1u64}}" })
+                            v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+                            if r.editable {
+                                button(mut v, "shot", if r.traced { "Restore this shot" } else { "Trace this shot" }, .Secondary, idle, .Do { json: "{\"cmd\":\"motion\",\"what\":\"shot\",\"shot\":${r.shot}}" })
+                            }
+                            if !r.all_local { button(mut v, "all", "Trace all", .Secondary, idle, .Do { json: "{\"cmd\":\"motion\",\"what\":\"all\"}" }) }
+                            if r.custom { button(mut v, "reset", "Restore render", .Ghost, idle, .Do { json: "{\"cmd\":\"motion\",\"what\":\"restore\"}" }) }
+                        }
+                        note(mut v, "hint", "Tracing applies a light filter to the original footage. It keeps the exact motion and saves a separate cut for free.", dim())
+                        continuity_controls(mut v, s, r, idle, full - 32.0)
+                    }
+                }
+            }
+            v.col("details", ui.Box { gap: 10.0, style: card }) { mut v =>
+                if ready {
+                    let audio = if r.audio { "Original audio" } else { "Silent" }
+                    v.text("verified", "${r.frames} frame times verified  ·  $audio", words(mut v, 13.0, ui.FACE_SEMIBOLD, green()))
+                    if r.animation != "" { note(mut v, "animation", r.animation, bright()) }
+                    if r.local != "" { note(mut v, "local", r.local, amber()) }
+                } else {
+                    v.text("title", "Remake the whole video", words(mut v, 15.0, ui.FACE_SEMIBOLD, bright()))
+                    note(mut v, "about", "Seedance redraws each video section. Studio matches the result to the original frame times. Faces, text and movement can vary.", dim())
+                    note(mut v, "sound", if p.clip_audio { "Studio will copy the original audio without changing its speed." } else { "The remake will be silent. Turn on original audio in Settings to keep it." }, bright())
+                }
+                if r.error != "" { note(mut v, "error", r.error, amber()) }
+                if !idle { note(mut v, "work", "${p.busy}…", amber()) }
+                v.row("render", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if r.pending != "" {
+                        let label = if r.error != "" { "Get new quote" } else { "Resume ${r.pending}" }
+                        if r.repair_key == "" {
+                            button(mut v, "resume", label, .Primary, idle, .Do { json: "{\"cmd\":\"remake\",\"final\":${r.pending == "1080p"}}" })
+                        }
+                    } else {
+                        button(mut v, "quote", if r.draft { "Quote another 480p" } else { "Quote 480p draft" }, if ready { .Secondary } else { .Primary }, idle && s.now.connected, .Do { json: command("remake") })
+                        if r.draft {
+                            button(mut v, "upgrade", "Quote 1080p", .Secondary, idle && s.now.connected, .Do { json: "{\"cmd\":\"remake\",\"final\":true}" })
+                        }
+                    }
+                    if !ready { button(mut v, "source", "Play original", .Secondary, true, open_movie("source")) }
+                    button(mut v, "settings", "Settings", .Ghost, idle, .Show { tab: .Settings })
+                }
+                note(mut v, "price", if !s.now.connected { "Connect to Higgsfield to request a quote." } else { "A draft quote sends silent video to Higgsfield. You approve the cost before rendering." }, dim())
+            }
+            if !ready { note(mut v, "separate", "Remake follows the people and camera in the footage. Cast edits, scene prompts and the scene frame rate apply to the storyboard only.", dim()) }
+        }
+    }
+}
+
+priv fn settings_page(mut v: ui.View<Msg>, s: State, p: Project, w: f32) {
+    let f = s.form
+    let idle = p.busy == ""
+    let fw = std.num.min(w - 40.0, 720.0)
+    let inner = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+        v.col("inside", ui.Box { style: inner }) { mut v => v.col("form", ui.Box { w: .Fixed { pt: fw }, gap: 14.0 }) { mut v =>
+            v.row("top", ui.Box { gap: 14.0 }) { mut v =>
+                v.col("title", ui.Box { gap: 6.0 }) { mut v =>
+                    caption(mut v, "caption", "Title")
+                    line_field(mut v, "name", "Title", f.name) { move c => Msg.Name { change: move c } }
+                }
+                v.col("length", ui.Box { w: .Fixed { pt: 150.0 }, gap: 6.0 }) { mut v =>
+                    caption(mut v, "caption", "Length in seconds")
+                    line_field(mut v, "length", "Length in seconds", f.length) { move c => Msg.Length { change: move c } }
+                }
+            }
+            v.col("idea", ui.Box { gap: 6.0 }) { mut v =>
+                caption(mut v, "caption", "Idea")
+                text_editor(mut v, "text", "Idea", f.text, fw, 5u64, s, s.dialog is .None)
+            }
+            v.row("looks", ui.Box { gap: 14.0 }) { mut v =>
+                chooser(mut v, s, f, .Studio, "Studio", "studio")
+                chooser(mut v, s, f, .Style, "Style", "style")
+            }
+            v.row("models", ui.Box { gap: 14.0 }) { mut v =>
+                chooser(mut v, s, f, .Video, if p.remake.enabled { "Scene video model" } else { "Video model" }, "video")
+                chooser(mut v, s, f, .Image, "Image model", "image")
+            }
+            v.row("shape", ui.Box { gap: 14.0 }) { mut v =>
+                chooser(mut v, s, f, .Aspect, if p.remake.enabled { "Scene shape" } else { "Shape" }, "aspect")
+                chooser(mut v, s, f, .Fps, if p.remake.enabled { "Scene frame rate" } else { "Frame rate" }, "fps")
+            }
+            save_row(mut v, s)
+            let rule = v.style(ui.Style { bg: .Some(edge()) })
+            v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+            caption(mut v, "footage", "Remake a video (optional)")
+            note(mut v, "file", if p.source == "" { "Choose a file or paste a YouTube link. Studio finds the cast in YouTube videos automatically." } else { p.source }, if p.source == "" { dim() } else { bright() })
+            if p.credit != "" { note(mut v, "credit", "Credit: ${p.credit}", dim()) }
+            v.row("link", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                line_field(mut v, "url", "YouTube link", s.link) { move c => Msg.Link { change: move c } }
+                button(mut v, "use", if idle { "Use link" } else { "${p.busy}…" }, .Secondary, idle && s.link.value != "", .UseLink)
+            }
+            v.row("source", ui.Box { gap: 8.0, w: .Hug }) { mut v =>
+                button(mut v, "choose", if p.source == "" { "Choose a file…" } else { "Choose another…" }, .Secondary, idle, .Do { json: command("choose_source") })
+                if p.source != "" {
+                    if !p.ingested { button(mut v, "read", "Read it", .Secondary, idle, .Do { json: command("ingest") }) }
+                    button(mut v, "remove", "Remove", .Ghost, idle, .Do { json: "{\"cmd\":\"settings\",\"slug\":${q(p.slug)},\"source\":\"\"}" })
+                }
+            }
+            if p.source != "" { ui.kit.switch_compact(mut v, "sound", "Keep the exact original audio", f.clip_audio, .ClipAudio, .Dark) }
+            if p.remake.enabled {
+                v.row("whole", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    button(mut v, "go", "Open Remake", .Secondary, true, .Show { tab: .Remake })
+                    caption(mut v, "time", "Full video  ·  ${p.remake.fps}  ·  Higgsfield Seedance 2.5")
+                }
+            }
+            v.rect("rule2", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+            v.row("danger", ui.Box { gap: 8.0, w: .Hug }) { mut v =>
+                button(mut v, "folder", "Show files", .Secondary, true, .Do { json: "{\"cmd\":\"open\",\"what\":\"folder\"}" })
+                button(mut v, "delete", "Delete project", .Danger, idle, .DeleteProject)
+            }
+        } }
+    }
+}
+
+// ---- frame --------------------------------------------------------------------------------------
+
+priv fn draw_side(mut v: ui.View<Msg>, s: State) {
+    let sw = side_w(v.vp().w)
+    let st = v.style(ui.Style { bg: .Some(deep()), pad: ui.Insets { left: 12.0, top: 46.0, right: 12.0, bottom: 14.0 } })
+    v.col("side", ui.Box { w: .Fixed { pt: sw }, h: .Fill, gap: 10.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("app", "Projects", words(mut v, 15.0, ui.FACE_SEMIBOLD, bright()))
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "new", "New", .Primary, s.ready, .New)
+        }
+        v.scroll("projects", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for x in s.now.projects {
+                let on = x.slug == s.now.slug
+                let row = v.style(ui.Style { bg: .Some(if on { raised() } else { ui.Color.clear() }), hover_bg: .Some(raised()), radius: 7.0, pad: ui.Insets.xy(10.0, 8.0) })
+                v.col(x.slug, ui.Box { gap: 2.0, style: row }) { mut v =>
+                    v.on_click(.Open { slug: x.slug.clone() })
+                    v.text("title", clip(mut v, x.title, 13.0, sw - 50.0, 1u64), words(mut v, 13.0, ui.FACE_MEDIUM, bright()))
+                    v.text("info", x.info, words(mut v, 11.5, ui.FACE_REGULAR, dim()))
+                }
+            }
+        }
+        if s.status != "" && s.now.running > 0u64 { v.text_box("status", clip(mut v, s.status, 11.0, sw - 30.0, 3u64), .Fill, .Hug, words(mut v, 11.0, ui.FACE_REGULAR, dim())) }
+        v.row("link", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(if s.now.connected { green() } else if s.now.connecting || !s.ready { amber() } else { rgb(0x6B6772u32) }), radius: 4.0 })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            let text = if !s.ready { "Starting…" } else if s.now.connecting { "Connecting…" } else if !s.now.connected { (if sw < 200.0 { "Offline" } else { "Not connected" }) } else if s.now.credits != "" { "${s.now.credits} credits" } else { "Connected" }
+            v.text("text", text, words(mut v, 12.0, ui.FACE_REGULAR, dim()))
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if s.ready && !s.now.connected { button(mut v, "connect", "Connect", .Secondary, !s.now.connecting, .Do { json: command("connect") }) }
+        }
+    }
+}
+
+/// What can be added or made on this page.
+priv fn head_actions(mut v: ui.View<Msg>, s: State, p: Project) {
+    if s.tab is .Cast && p.cast.len() > 0u64 {
+        button(mut v, "all", "Generate missing", .Secondary, true, .Do { json: "{\"cmd\":\"generate_cast\",\"ids\":[]}" })
+        button(mut v, "add", "Add cast", .Secondary, true, .NewCast)
+    }
+    if s.tab is .Scenes && p.scenes.len() > 0u64 {
+        button(mut v, "rewrite", "Rewrite storyboard", .Secondary, p.busy == "", .Do { json: command("storyboard") })
+        button(mut v, "add", "Add scene", .Secondary, true, .AddScene)
+    }
+}
+
+priv fn draw_head(mut v: ui.View<Msg>, s: State, p: Project, w: f32) {
+    let tight = w < (if p.remake.enabled { 670.0 } else { 560.0 })
+    v.col("head", ui.Box { gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } }) }) { mut v =>
+        v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("title", clip(mut v, p.title, 19.0, w - (if p.output != "" { 330.0 } else { 220.0 }), 1u64), words(mut v, 19.0, ui.FACE_SEMIBOLD, bright()))
+                let info = if s.tab is .Remake { "YouTube remake  ·  ${p.spent} project credits spent" } else { "${p.total} s, ${p.rendered} of ${p.scenes.len()} scenes rendered, ${p.spent} credits spent" }
+                v.text("info", clip(mut v, info, 12.0, w - (if p.output != "" { 330.0 } else { 220.0 }), 1u64), words(mut v, 12.0, ui.FACE_REGULAR, dim()))
+            }
+            if s.tab is .Remake {
+                if p.remake.quality != "" { button(mut v, "folder", "Show files", .Secondary, true, open_movie("remake_folder")) }
+            } else {
+                button(mut v, "undo", "Undo", .Ghost, s.form.dirty || s.now.undo != "", .Undo)
+                if p.output != "" { button(mut v, "watch", "Watch film", .Secondary, true, .Do { json: "{\"cmd\":\"open\",\"what\":\"output\"}" }) }
+                button(mut v, "export", if p.busy != "" { "${p.busy}…" } else { "Export film" }, if p.rendered == p.scenes.len() { .Primary } else { .Secondary }, p.busy == "" && p.scenes.len() > 0u64, .Do { json: command("export") })
+            }
+        }
+        v.row("tabs", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let at: u64 = match s.tab { .Cast => 0u64, .Scenes => 1u64, .Settings => 2u64, .Remake => 3u64 }
+            if p.remake.enabled {
+                ui.kit.segments(mut v, "tab", ["Cast", "Scenes", "Settings", "Remake"], at, std.num.min(w - 40.0, 360.0), .Dark) { i => Msg.Show { tab: if i == 0u64 { .Cast } else if i == 1u64 { .Scenes } else if i == 2u64 { .Settings } else { .Remake } } }
+            } else {
+                ui.kit.segments(mut v, "tab", ["Cast", "Scenes", "Settings"], at, 270.0, .Dark) { i => Msg.Show { tab: if i == 0u64 { .Cast } else if i == 1u64 { .Scenes } else { .Settings } } }
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if !tight { head_actions(mut v, s, p) }
+        }
+        if tight { v.row("actions", ui.Box { gap: 8.0, w: .Hug }) { mut v => head_actions(mut v, s, p) } }
+        if p.outdated && (s.tab is .Cast || s.tab is .Scenes) { note(mut v, "outdated", "The settings changed after this storyboard was written. Rewrite it to bring it up to date.", amber()) }
+    }
+}
+
+/// A box in front of everything, on a dark shade.
+priv fn front(mut v: ui.View<Msg>, key: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
+    let box = v.style(ui.Style { bg: .Some(panel()), radius: 12.0, pad: ui.Insets.all(20.0), shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.5 }.with_border(1.0, rgb(0x3A3741u32)))
+    v.col(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed { pt: w }, gap: 14.0, style: box }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Close)
+            body(mut v)
+        }
+    }
+}
+
+priv fn heading(mut v: ui.View<Msg>, text: str) { v.text_box("heading", text, .Fill, .Hug, words(mut v, 17.0, ui.FACE_SEMIBOLD, bright())) }
+
+priv fn end_row(mut v: ui.View<Msg>, yes: str, kind: ui.kit.ButtonKind, move on_yes: Msg, move on_no: Msg) {
+    v.row("end", ui.Box { gap: 8.0 }) { mut v =>
+        wide_button(mut v, "no", "Cancel", .Secondary, true, move on_no)
+        wide_button(mut v, "yes", yes, kind, true, move on_yes)
+    }
+}
+
+priv fn draw_new(mut v: ui.View<Msg>, s: State) {
+    let f = s.fresh
+    front(mut v, "new", 600.0) { mut v =>
+        heading(mut v, "New project")
+        caption(mut v, "name_label", "Title")
+        line_field(mut v, "name", "Title", f.name) { move c => Msg.Name { change: move c } }
+        v.row("idea_head", ui.Box { align: .Center }) { mut v =>
+            caption(mut v, "caption", "What happens in it?")
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "suggest", if s.ideas_asked { "More ideas" } else { "Suggest ideas" }, .Ghost, true, .Suggest)
+        }
+        text_editor(mut v, "text", "What happens in it?", f.text, 560.0, 5u64, s, true)
+        if s.ideas_asked {
+            for i in 0u64..std.num.min(s.now.ideas.len(), 4u64) {
+                let row = v.style(ui.Style { bg: .Some(back()), hover_bg: .Some(raised()), radius: 7.0, pad: ui.Insets.xy(10.0, 7.0) })
+                v.col_at("idea", i, ui.Box { gap: 2.0, style: row }) { mut v =>
+                    v.on_click(.UseIdea { at: i })
+                    v.text("title", s.now.ideas[i].title, words(mut v, 13.0, ui.FACE_MEDIUM, bright()))
+                    v.text("text", clip(mut v, s.now.ideas[i].idea, 11.5, 530.0, 1u64), words(mut v, 11.5, ui.FACE_REGULAR, dim()))
+                }
+            }
+        }
+        v.row("looks", ui.Box { gap: 14.0 }) { mut v =>
+            chooser(mut v, s, f, .Studio, "Studio", "studio")
+            chooser(mut v, s, f, .Style, "Style", "style")
+            v.col("length", ui.Box { w: .Fixed { pt: 130.0 }, gap: 6.0 }) { mut v =>
+                caption(mut v, "caption", "Length in seconds")
+                line_field(mut v, "length", "Length in seconds", f.length) { move c => Msg.Length { change: move c } }
+            }
+        }
+        end_row(mut v, "Create project", .Primary, .Submit, .Close)
+    }
+}
+
+priv fn draw_new_cast(mut v: ui.View<Msg>, s: State) {
+    let f = s.fresh
+    front(mut v, "newcast", 480.0) { mut v =>
+        heading(mut v, "Add cast")
+        caption(mut v, "name_label", "Name")
+        line_field(mut v, "name", "Name", f.name) { move c => Msg.Name { change: move c } }
+        kinds(mut v, s, f, 440.0)
+        caption(mut v, "text_label", "What it looks like")
+        text_editor(mut v, "text", "What it looks like", f.text, 440.0, 5u64, s, true)
+        end_row(mut v, "Add", .Primary, .Submit, .Close)
+    }
+}
+
+priv fn draw_choices(mut v: ui.View<Msg>, s: State, what: Setting) {
+    let title = match what { .Studio => "Studio", .Style => "Style", .Aspect => "Shape", .Fps => "Frame rate", .Video => "Video model", .Image => "Image model" }
+    let now = if s.dialog is .None { s.form.setting(what) } else { s.fresh.setting(what) }
+    front(mut v, "choices", 400.0) { mut v =>
+        heading(mut v, title)
+        if options(s, what).len() > 9u64 { line_field(mut v, "filter", "Search", s.filter) { move c => Msg.Filter { change: move c } } }
+        let list = matching(s, what)
+        if list.len() == 0u64 { note(mut v, "none", "No match", dim()) }
+        v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(list.len().to_f32() * 36.0, 420.0) }, gap: 2.0 }) { mut v =>
+            for i in 0u64..list.len() {
+                let on = list[i].id == now
+                let row = v.style(ui.Style { bg: .Some(if on { rgb(0x4A1D21u32) } else { ui.Color.clear() }), hover_bg: .Some(raised()), radius: 7.0, pad: ui.Insets.xy(10.0, 8.0), color: .Some(bright()), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                v.button_box(list[i].id, list[i].label, .Fill, .Fixed { pt: 34.0 }, row, .Chosen { value: list[i].id.clone() })
+            }
+        }
+        wide_button(mut v, "cancel", "Cancel", .Secondary, true, .Close)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let root = v.style(ui.Style { bg: .Some(back()) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("app", ui.Box { h: .Fill }) { mut v =>
+            draw_side(mut v, s)
+            if s.now.project is .Some(p) {
+                let has_panel = (s.tab is .Cast && p.cast.len() > 0u64) || (s.tab is .Scenes && p.scenes.len() > 0u64)
+                let w = vp.w - side_w(vp.w) - (if has_panel { edit_w(vp.w) } else { 0.0 })
+                v.col("page", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+                    draw_head(mut v, s, p, w)
+                    match s.tab {
+                        .Cast => cast_page(mut v, s, p, w)
+                        .Scenes => scenes_page(mut v, s, p, w)
+                        .Remake => remake_page(mut v, s, p, w)
+                        .Settings => settings_page(mut v, s, p, w)
+                    }
+                }
+                if s.tab is .Cast && s.cast() is .Some(c) { cast_panel(mut v, s, c) }
+                if s.tab is .Scenes && s.scene() is .Some(x) { scene_panel(mut v, s, p, x) }
+            } else if s.ready {
+                empty(mut v, "Make your first film", "Start with an idea. The studio turns it into cast and scenes.", "New project", true, .New, "", .Nothing)
+            } else {
+                v.col("startup", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+                    v.row("wordmark", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("blood", "BLOOD", words(mut v, 24.0, ui.FACE_SEMIBOLD, red()))
+                        v.text("studio", "STUDIO", words(mut v, 24.0, ui.FACE_SEMIBOLD, bright()))
+                    }
+                    v.text("status", "Starting the video engine…", words(mut v, 13.0, ui.FACE_REGULAR, dim()))
+                }
+            }
+        }
+        if !s.toasts.is_empty() {
+            v.col("toasts", ui.Box { h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(18.0) }) }) { mut v =>
+                ui.kit.toast_stack(mut v, "stack", s.toasts.items(), .Dark) { id => Msg.Dismiss { id } }
+            }
+        }
+        if s.dialog is .NewProject { draw_new(mut v, s) }
+        if s.dialog is .NewCast { draw_new_cast(mut v, s) }
+        if s.choosing is .Some(what) { draw_choices(mut v, s, what) }
+        if s.asks.len() > 0u64 {
+            let a = s.asks[0u64]
+            front(mut v, "ask", 440.0) { mut v =>
+                heading(mut v, a.title)
+                for i in 0u64..a.lines.len() { v.text_box("line$i", a.lines[i], .Fill, .Hug, words(mut v, 13.0, ui.FACE_REGULAR, rgb(0xC9C5CFu32))) }
+                end_row(mut v, a.yes, if a.danger { .Danger } else { .Primary }, .Answer { yes: true }, .Answer { yes: false })
+            }
+        }
+    }
+    let cmd = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.Char { ch: 's' }, cmd, .Save)
+    v.key(ui.KeyIn.Char { ch: 'n' }, cmd, .New)
+    v.key(ui.KeyIn.Char { ch: 'z' }, cmd, .Undo)
+    v.key(.Backspace, cmd, .Delete)
+}

@@ -1,0 +1,17 @@
+{
+  "client_id": "https://cdn.jsdelivr.net/gh/maschad96/blood-studio@main/docs/client-metadata.json",
+  "client_name": "Blood Studio",
+  "client_uri": "https://github.com/maschad96/blood-studio",
+  "logo_uri": "https://cdn.jsdelivr.net/gh/maschad96/blood-studio@main/docs/media/play.png",
+  "redirect_uris": [
+    "http://127.0.0.1:53729/cimd/callback"
+  ],
+  "token_endpoint_auth_method": "none",
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ]
+}

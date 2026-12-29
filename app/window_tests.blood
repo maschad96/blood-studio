@@ -1,0 +1,181 @@
+namespace app
+
+// Real pointer and key events, routed through the drawn window.
+
+impl ui.App<Msg> for State {
+    fn draw(s: State, mut v: ui.View<Msg>) { app.draw(s, mut v) }
+    fn on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) { update(mut s, msg.clone()) }
+}
+
+struct Rig { w: ui.Scene<Msg>, sh: ui.FakeShell, s: State }
+
+priv fn rig(wide: f32) -> Rig {
+    let r = Rig { w: ui.Scene.open<Msg>(1024u64, wide, 900.0), sh: ui.FakeShell {}, s: sample() }
+    r.frame()
+    r
+}
+
+priv fn Rig.frame(mut r: Rig) {
+    for _ in 0u64..3u64 { let _ = r.w.step(r.s, mut r.sh, ui.OutlineText {}) }
+}
+
+priv fn Rig.send(mut r: Rig, move e: ui.Input) {
+    r.w.input(mut r.s, e)
+    r.frame()
+}
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) { r.send(.Key { key, mods }) }
+
+priv fn panel_id(name: str) -> ui.Id { ui.key("root").child("app").child("edit").child("scroll").child("inside").child(name) }
+
+priv fn Rig.press(mut r: Rig, id: ui.Id, dx: f32, dy: f32) -> bool {
+    let .Some(at) = r.w.rect_of(id) else { return false }
+    r.send(.Move { x: at.x + dx, y: at.y + dy })
+    r.send(.Down { x: at.x + dx, y: at.y + dy })
+    r.send(.Up { x: at.x + dx, y: at.y + dy })
+    true
+}
+
+test "clicking into the prompt and typing" {
+    let r = rig(1440.0)
+    assert r.press(panel_id("text"), 200.0, 20.0)
+    assert r.s.focused
+    r.send(.Commit { text: "," })
+    r.key(.Space, ui.Mods {})
+    r.send(.Commit { text: "tired" })
+    assert r.s.form.text.text == "a pilot, tired"
+    assert r.s.form.dirty
+    r.key(.Left, ui.Mods { shift: true, opt: true })
+    r.key(.Backspace, ui.Mods {})
+    r.send(.Commit { text: "calm" })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.form.text.text == "a pilot, calm\n"
+    r.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
+    r.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert r.s.copied == .Some("a pilot, calm\n")
+    r.key(.Backspace, ui.Mods {})
+    assert r.s.form.text.text == "" && r.s.out.len() == 0u64
+    r.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert r.s.form.text.text == "a pilot, calm\n"
+    r.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true })
+    assert r.s.out.len() == 1u64 && r.s.out[0u64].contains("a pilot, calm")
+}
+
+test "dragging selects" {
+    let r = rig(893.0)
+    let .Some(at) = r.w.rect_of(panel_id("text")) else {
+        assert false
+        return
+    }
+    r.send(.Down { x: at.x + 10.0, y: at.y + 18.0 })
+    r.send(.Move { x: at.x + 200.0, y: at.y + 18.0 })
+    r.send(.Up { x: at.x + 200.0, y: at.y + 18.0 })
+    assert r.s.form.text.selected() == "a pilot"
+    r.send(.Move { x: at.x + 10.0, y: at.y + 18.0 })
+    assert r.s.form.text.selected() == "a pilot"
+}
+
+test "the name field and the delete button" {
+    let r = rig(1440.0)
+    assert r.press(panel_id("name"), 300.0, 15.0)
+    r.send(.Commit { text: "x" })
+    assert r.s.form.name.value == "Marax"
+    assert r.press(panel_id("last").child("delete"), 20.0, 10.0)
+    assert r.s.out.len() == 1u64 && r.s.out[0u64].contains("delete_cast")
+}
+
+test "escape closes dialogs, and typing goes to the one in front" {
+    let r = rig(1440.0)
+    r.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true })
+    assert r.s.dialog is .NewProject
+    let box = ui.key("root").child("new").child("box")
+    assert r.press(box.child("name"), 60.0, 15.0)
+    r.send(.Commit { text: "Fog" })
+    assert r.press(box.child("text"), 60.0, 20.0)
+    r.send(.Commit { text: "A lamp" })
+    assert r.s.fresh.name.value == "Fog" && r.s.fresh.text.text == "A lamp"
+    assert r.s.form.name.value == "Mara" && !r.s.form.dirty
+    r.key(.Escape, ui.Mods {})
+    assert r.s.dialog is .None && r.s.out.len() == 0u64
+}
+
+test "a link is sent for checking" {
+    let r = rig(1440.0)
+    update(mut r.s, .Show { tab: .Settings })
+    r.w.invalidate()
+    r.frame()
+    let row = ui.key("root").child("app").child("page").child("page").child("inside").child("form").child("link")
+    assert r.press(row.child("url"), 60.0, 15.0)
+    r.send(.Commit { text: "youtu.be/UFlTpBX_c28" })
+    assert !r.s.form.dirty
+    assert r.press(row.child("use"), 10.0, 10.0)
+    assert r.s.out.len() == 1u64 && r.s.out[0u64] == "{\"cmd\":\"fetch_link\",\"url\":\"youtu.be/UFlTpBX_c28\"}"
+}
+
+test "a YouTube project opens on paired review and frame controls stay local" {
+    let r = rig(893.0)
+    let cut = Remake { enabled: true, style: "1990s Retro Cel", quality: "480p", draft: true, audio: true,
+        frame: 100u64, frames: 120u64, time: "3.303 s", shot_name: "Shot 2 of 3", shot: 2u64, shots: 3u64, editable: true }
+    let movie = Project { slug: "b", title: "Movie", length: "4", remake: move cut }
+    receive(mut r.s, Event { t: "state", slug: "b", project: .Some(move movie), connected: true })
+    r.w.invalidate()
+    r.frame()
+    assert r.s.tab is .Remake
+    let page = ui.key("root").child("app").child("page").child("remake").child("inside")
+    assert r.press(page.child("time").child("next"), 20.0, 10.0)
+    assert r.s.out[0u64] == "{\"cmd\":\"scrub\",\"delta\":1}"
+    assert r.press(page.child("play").child("compare"), 20.0, 10.0)
+    assert r.s.out[1u64] == "{\"cmd\":\"open\",\"what\":\"compare\"}"
+    let shots = page.child("motion").child("shots")
+    assert r.press(shots.child("shot"), 20.0, 10.0)
+    assert r.s.out[2u64] == "{\"cmd\":\"motion\",\"what\":\"shot\",\"shot\":2}"
+    assert r.press(shots.child("next"), 10.0, 10.0)
+    assert r.s.out[3u64] == "{\"cmd\":\"scrub\",\"shot\":3}"
+    assert r.press(page.child("details").child("render").child("quote"), 20.0, 10.0)
+    assert r.s.out[4u64] == command("remake")
+    assert r.press(page.child("playhead"), 182.0, 8.0)
+    assert r.s.out[5u64].contains("\"cmd\":\"scrub\",\"position\":")
+    assert !r.s.form.dirty
+    receive(mut r.s, Event { t: "state", slug: "c", project: .Some(Project { slug: "c" }) })
+    assert r.s.tab is .Cast
+}
+
+test "continuity opens the flagged frame, saves action notes and starts corrections at the playhead" {
+    let r = rig(930.0)
+    let cut = Remake { enabled: true, quality: "480p", draft: true, frame: 17u64, frames: 101u64,
+        shot_name: "Shot 1 of 2", shot: 1u64, shots: 2u64, shot_key: "take/0", editable: true,
+        prop_warning: "Possible extra prop on frames 15–21", prop_frame: 18u64 }
+    let movie = Project { slug: "b", title: "Movie", length: "4", remake: move cut }
+    receive(mut r.s, Event { t: "state", slug: "b", project: .Some(move movie) })
+    r.w.invalidate()
+    r.frame()
+    let card = ui.key("root").child("app").child("page").child("remake").child("inside").child("motion")
+    assert r.press(card.child("check").child("review"), 20.0, 10.0)
+    assert r.s.out[0u64].contains("\"cmd\":\"scrub\",\"position\":")
+    assert r.press(card.child("continuity").child("toggle"), 20.0, 10.0)
+    assert r.s.continuity
+    assert r.press(card.child("direction"), 18.0, 14.0)
+    r.send(.Commit { text: "One key turns the lock." })
+    assert r.s.form.dirty
+    assert r.press(card.child("apply").child("save"), 20.0, 10.0)
+    assert r.s.out[1u64] == "{\"cmd\":\"direction\",\"key\":\"take/0\",\"text\":\"One key turns the lock.\"}"
+    assert r.press(card.child("apply").child("import"), 20.0, 10.0)
+    assert r.s.out[2u64] == "{\"cmd\":\"correct\",\"key\":\"take/0\",\"frame\":17}"
+}
+
+test "a missing section offers animation or an explicit filter with paid resume disabled" {
+    let r = rig(893.0)
+    let cut = Remake { enabled: true, pending: "480p", repair_key: "take/0", repair_trace: true,
+        repair_frames: "frames 1–420 (420 frames)", repair_note: "Render paused." }
+    let movie = Project { slug: "b", title: "Movie", length: "43", remake: move cut }
+    receive(mut r.s, Event { t: "state", slug: "b", project: .Some(move movie), connected: false })
+    r.w.invalidate()
+    r.frame()
+    let page = ui.key("root").child("app").child("page").child("remake").child("inside")
+    let options = page.child("repair").child("options")
+    assert !r.press(page.child("details").child("render").child("resume"), 10.0, 10.0)
+    assert r.press(options.child("import"), 10.0, 10.0)
+    assert r.s.out[0u64] == "{\"cmd\":\"repair\",\"key\":\"take/0\"}"
+    assert r.press(options.child("filter"), 10.0, 10.0)
+    assert r.s.out[1u64] == "{\"cmd\":\"repair\",\"key\":\"take/0\",\"trace\":true}"
+}

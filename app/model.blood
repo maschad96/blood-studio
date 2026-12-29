@@ -1,0 +1,183 @@
+namespace app
+
+// What the worker sends. See engine/worker.py.
+
+@derive(std.Json, Eq)
+pub struct Thumb { pub path: str = "", pub w: u64 = 0u64, pub h: u64 = 0u64 }
+
+@derive(std.Json, Eq)
+pub struct Choice { pub id: str = "", pub label: str = "" }
+
+/// A studio, and what choosing it sets.
+@derive(std.Json, Eq)
+pub struct Studio { pub id: str = "", pub label: str = "", pub style: str = "", pub video: str = "", pub image: str = "" }
+
+@derive(std.Json, Eq)
+pub struct ProjectRow { pub slug: str = "", pub title: str = "", pub info: str = "" }
+
+@derive(std.Json, Eq)
+pub struct Idea { pub title: str = "", pub idea: str = "", pub style: str = "" }
+
+@derive(std.Json, Eq)
+pub struct Variant { pub index: u64 = 0u64, pub thumb: Thumb = Thumb {} }
+
+@derive(std.Json, Eq)
+pub struct Cast {
+    pub id: str = ""
+    pub tag: str = ""
+    pub kind: str = ""
+    pub prompt: str = ""
+    pub approved: bool = false
+    pub used: bool = false
+    pub busy: str = ""
+    pub error: str = ""
+    pub count: u64 = 1u64
+    pub picked: u64 = 0u64
+    pub scenes: u64 = 0u64
+    /// Timestamp when the preview shows a reference frame from the source.
+    pub reference: str = ""
+    pub thumb: Thumb = Thumb {}
+    pub variants: Vec<Variant> = []
+}
+
+@derive(std.Json, Eq)
+pub struct Scene {
+    pub n: u64 = 0u64
+    pub window: str = ""
+    pub seconds: str = ""
+    pub prompt: str = ""
+    pub cast: Vec<str> = []
+    pub draft: bool = false
+    pub r#final: bool = false
+    pub stale: bool = false
+    pub approved: bool = false
+    pub busy: str = ""
+    pub error: str = ""
+    /// The picture is the shot being remade, not a render.
+    pub original: bool = false
+    pub thumb: Thumb = Thumb {}
+}
+
+@derive(std.Json, Eq)
+pub struct Remake {
+    pub enabled: bool = false
+    pub style: str = ""
+    pub fps: str = ""
+    pub pending: str = ""
+    pub error: str = ""
+    pub draft: bool = false
+    pub r#final: bool = false
+    pub quality: str = ""
+    pub local: str = ""
+    pub method: str = ""
+    pub animation: str = ""
+    pub shot_key: str = ""
+    pub direction: str = ""
+    pub correction: str = ""
+    pub correction_frame: u64 = 0u64
+    pub on_correction: bool = false
+    pub prop_warning: str = ""
+    pub prop_frame: u64 = 0u64
+    pub repair_key: str = ""
+    pub repair_frames: str = ""
+    pub repair_note: str = ""
+    pub repair_trace: bool = false
+    pub shot_name: str = ""
+    pub shot: u64 = 0u64
+    pub shots: u64 = 0u64
+    pub editable: bool = false
+    pub traced: bool = false
+    pub custom: bool = false
+    pub all_local: bool = false
+    pub audio: bool = false
+    pub left: Thumb = Thumb {}
+    pub right: Thumb = Thumb {}
+    pub frame: u64 = 0u64
+    pub frames: u64 = 0u64
+    pub time: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Project {
+    pub slug: str = ""
+    pub title: str = ""
+    pub idea: str = ""
+    pub source: str = ""
+    /// Source credit for the YouTube video this project remakes.
+    pub credit: str = ""
+    pub ingested: bool = false
+    pub length: str = ""
+    pub studio: str = ""
+    pub style: str = ""
+    pub aspect: str = ""
+    pub fps: str = ""
+    pub video_model: str = ""
+    pub image_model: str = ""
+    pub clip_audio: bool = false
+    pub total: str = ""
+    pub spent: str = ""
+    pub rendered: u64 = 0u64
+    pub output: str = ""
+    pub busy: str = ""
+    pub outdated: bool = false
+    pub remake: Remake = Remake {}
+    pub cast: Vec<Cast> = []
+    pub scenes: Vec<Scene> = []
+}
+
+@derive(std.Json, Eq)
+pub struct Event {
+    pub t: str = ""
+    // toast, status
+    pub tone: str = ""
+    pub text: str = ""
+    // ask
+    pub id: str = ""
+    pub title: str = ""
+    pub lines: Vec<str> = []
+    pub yes: str = ""
+    pub danger: bool = false
+    // state
+    pub connected: bool = false
+    pub connecting: bool = false
+    pub credits: str = ""
+    pub undo: str = ""
+    pub slug: str = ""
+    pub projects: Vec<ProjectRow> = []
+    /// How many of this window's commands the state includes.
+    pub seen: u64 = 0u64
+    /// Something is still going on, so another state will follow.
+    pub working: bool = false
+    pub running: u64 = 0u64
+    pub studios: Vec<Studio> = []
+    pub styles: Vec<str> = []
+    pub aspects: Vec<str> = []
+    pub fps: Vec<str> = []
+    pub kinds: Vec<str> = []
+    pub video_models: Vec<Choice> = []
+    pub image_models: Vec<Choice> = []
+    pub ideas: Vec<Idea> = []
+    pub project: Option<Project> = .None
+}
+
+pub fn parse(line: str) -> Option<Event> {
+    try { .Some(std.json.decode<Event>(line)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A JSON string.
+pub fn q(s: str) -> str { std.json.encode<str>(s) }
+
+test "reads worker events" {
+    let e = parse("{\"t\":\"state\",\"slug\":\"a\",\"project\":{\"slug\":\"a\",\"title\":\"A\",\"cast\":[{\"id\":\"c1\",\"tag\":\"@Mara\",\"thumb\":{\"path\":\"\",\"w\":0,\"h\":0},\"variants\":[]}],\"scenes\":[{\"n\":1,\"final\":true,\"cast\":[\"@Mara\"]}]}}")
+    assert e is .Some(_)
+    if e is .Some(x) {
+        assert x.project is .Some(_)
+        if x.project is .Some(p) {
+            assert p.cast[0u64].tag == "@Mara"
+            assert p.scenes[0u64].r#final
+        }
+    }
+    assert parse("{\"t\":\"state\",\"project\":null}") is .Some(_)
+    assert parse("nonsense") is .None
+    assert q("a \"b\"\n") == "\"a \\\"b\\\"\\n\""
+}

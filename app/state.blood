@@ -1,0 +1,548 @@
+namespace app
+
+// What the window knows, and what every message does to it. Nothing here touches the worker or the
+// clipboard: commands collect in `out` and main.blood delivers them, so tests can read them.
+
+@derive(Copy, Eq)
+pub enum Tab { Cast, Scenes, Settings, Remake }
+
+@derive(Copy, Eq)
+pub enum Dialog { None, NewProject, NewCast }
+
+/// A setting chosen from a list.
+@derive(Copy, Eq)
+pub enum Setting { Studio, Style, Aspect, Fps, Video, Image }
+
+pub enum Msg {
+    Poll
+    Quit
+    Open { slug: str }
+    Show { tab: Tab }
+    PickCast { id: str }
+    PickScene { n: u64 }
+    Name { change: ui.FieldChange }
+    Length { change: ui.FieldChange }
+    Filter { change: ui.FieldChange }
+    Link { change: ui.FieldChange }
+    /// Checks the YouTube video and asks before importing it.
+    UseLink
+    ToggleContinuity
+    Edit { act: Act, cols: u64 }
+    Copy { cut: bool }
+    Paste
+    Focus { on: bool }
+    Drag { on: bool }
+    Kind { kind: str }
+    Count { by: i32 }
+    Tag { tag: str }
+    ClipAudio
+    Choose { what: Setting }
+    Chosen { value: str }
+    New
+    NewCast
+    Submit
+    Suggest
+    UseIdea { at: u64 }
+    Close
+    Save
+    Discard
+    /// Sends a command as it is, after saving any edits.
+    Do { json: str }
+    Undo
+    Delete
+    DeleteProject
+    AddScene
+    MoveScene { by: i32 }
+    Answer { yes: bool }
+    Dismiss { id: u64 }
+    Nothing
+}
+
+/// The fields being edited: one project, cast member or scene.
+pub struct Form {
+    /// What is being edited, such as "cast:c1".
+    pub key: str = ""
+    pub name: ui.TextField = ui.TextField {}
+    pub length: ui.TextField = ui.TextField {}
+    pub text: Editor = Editor {}
+    pub kind: str = ""
+    pub count: u64 = 4u64
+    pub tags: Vec<str> = []
+    pub studio: str = ""
+    pub style: str = ""
+    pub aspect: str = ""
+    pub fps: str = ""
+    pub video: str = ""
+    pub image: str = ""
+    pub clip_audio: bool = false
+    pub dirty: bool = false
+}
+
+/// A picture the window has loaded.
+pub struct Pic { pub path: str, pub id: ui.ImageId, pub w: u64, pub h: u64 }
+
+pub struct State {
+    pub now: Event = Event {}
+    pub ready: bool = false
+    pub tab: Tab = .Cast
+    pub cast_id: str = ""
+    pub scene_n: u64 = 1u64
+    /// Select this cast member once the worker has added it.
+    pub expect: str = ""
+    pub form: Form = Form {}
+    pub dialog: Dialog = .None
+    pub fresh: Form = Form {}
+    pub ideas_asked: bool = false
+    pub choosing: Option<Setting> = .None
+    pub filter: ui.TextField = ui.TextField {}
+    pub link: ui.TextField = ui.TextField {}
+    pub continuity: bool = false
+    pub asks: Vec<Event> = []
+    pub toasts: ui.kit.ToastQueue
+    pub status: str = ""
+    pub focused: bool = false
+    pub dragging: bool = false
+    pub pics: Vec<Pic> = []
+    pub sent: u64 = 0u64
+    pub out: Vec<str> = []
+    /// Text for the clipboard, and whether to paste from it.
+    pub copied: Option<str> = .None
+    pub paste: bool = false
+    pub quitting: bool = false
+    pub quit: bool = false
+}
+
+pub fn State.new() -> State { State { toasts: ui.kit.ToastQueue.new() } }
+
+pub fn State.project(s: State) -> Option<Project> { s.now.project.clone() }
+
+pub fn State.cast(s: State) -> Option<Cast> {
+    if s.now.project is .Some(p) { for c in p.cast { if c.id == s.cast_id { return .Some(c.clone()) } } }
+    .None
+}
+
+pub fn State.scene(s: State) -> Option<Scene> {
+    if s.now.project is .Some(p) { for x in p.scenes { if x.n == s.scene_n { return .Some(x.clone()) } } }
+    .None
+}
+
+pub fn State.send(mut s: State, move json: str) {
+    s.sent += 1u64
+    s.out.push(move json)
+}
+
+pub fn command(name: str) -> str { "{\"cmd\":${q(name)}}" }
+pub fn command_id(name: str, id: str) -> str { "{\"cmd\":${q(name)},\"id\":${q(id)}}" }
+pub fn command_n(name: str, n: u64) -> str { "{\"cmd\":${q(name)},\"n\":$n}" }
+
+priv fn list_json(xs: [str]) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push(q(x)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn has(xs: [str], x: str) -> bool {
+    for y in xs { if std.text.eq_fold(y, x) { return true } }
+    false
+}
+
+priv fn field(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+/// What the worker puts in a scene nobody has described yet.
+pub const BLANK: str = "Describe what happens in this scene."
+
+/// The form for what is selected now, as saved.
+priv fn fresh_form(s: State) -> Form {
+    let .Some(p) = s.now.project else { return Form {} }
+    match s.tab {
+        .Remake => if p.remake.shot_key != "" {
+            return Form { key: "direction:${p.remake.shot_key}", text: Editor.of(p.remake.direction) }
+        }
+        .Cast => if s.cast() is .Some(c) {
+            return Form { key: "cast:${p.slug}:${c.id}", name: field(c.tag.replace("@", "")), text: Editor.of(c.prompt), kind: c.kind.clone(), count: c.count }
+        }
+        .Scenes => if s.scene() is .Some(x) {
+            return Form { key: "scene:${p.slug}:${x.n}", length: field(x.seconds), text: Editor.of(if x.prompt == BLANK { "" } else { x.prompt }), tags: x.cast.clone() }
+        }
+        .Settings => return Form {
+            key: "settings:${p.slug}", name: field(p.title), length: field(p.length), text: Editor.of(p.idea)
+            studio: p.studio.clone(), style: p.style.clone(), aspect: p.aspect.clone(), fps: p.fps.clone()
+            video: p.video_model.clone(), image: p.image_model.clone(), clip_audio: p.clip_audio
+        }
+    }
+    Form {}
+}
+
+priv fn same(a: Form, b: Form) -> bool {
+    a.key == b.key && a.name.value == b.name.value && a.length.value == b.length.value && a.text.text == b.text.text
+        && a.kind == b.kind && a.count == b.count && a.tags == b.tags && a.studio == b.studio && a.style == b.style
+        && a.aspect == b.aspect && a.fps == b.fps && a.video == b.video && a.image == b.image && a.clip_audio == b.clip_audio
+}
+
+/// Shows what is saved, unless there are edits, or the worker has not taken the last save yet.
+priv fn refresh(mut s: State) {
+    let next = fresh_form(s)
+    let moved = next.key != s.form.key
+    if !moved && (s.form.dirty || s.now.seen < s.sent) { return }
+    if moved || !same(next, s.form) { s.form = move next }
+}
+
+/// Why the form cannot be saved, or "".
+pub fn problem(s: State, f: Form) -> str {
+    if f.key.starts_with("direction:") {
+        let at: u64 = 0u64
+        for _ in 0u64..300u64 {
+            if at >= f.text.text.len() { return "" }
+            at = f.text.text.next_grapheme(at)
+        }
+        return if at == f.text.text.len() { "" } else { "Keep the action note to 300 characters or fewer." }
+    }
+    if f.key.starts_with("settings:") || f.key == "new" {
+        if f.name.value.trim() == "" { return "Give the project a title." }
+        let n = std.num.parse_f64(f.length.value.trim()) ?? 0.0
+        return if n >= 3.0 && n <= 3600.0 { "" } else { "Length must be from 3 to 3600 seconds." }
+    }
+    if f.text.text.trim() == "" { return if f.key.starts_with("scene:") { "Describe what happens in this scene." } else { "Describe what this should look like." } }
+    if f.key.starts_with("scene:") {
+        let n = std.num.parse_f64(f.length.value.trim()) ?? 0.0
+        return if n >= 1.0 && n <= 45.0 { "" } else { "A scene must be from 1 to 45 seconds." }
+    }
+    let tag = "@${f.name.value.trim().replace("@", "")}"
+    if tag == "@" { return "Give this a name." }
+    if s.now.project is .Some(p) {
+        for c in p.cast { if std.text.eq_fold(c.tag, tag) && !f.key.ends_with(":${c.id}") { return "$tag already exists in this project." } }
+    }
+    ""
+}
+
+priv fn say(mut s: State, tone: ui.kit.ToastTone, text: str) {
+    let _ = s.toasts.push(tone, text.clone(), "", if tone is .Error { 12_000u32 } else { 4_000u32 }, true)
+}
+
+/// Saves any edits. False when they cannot be saved yet, and then nothing else should happen.
+priv fn leave(mut s: State) -> bool {
+    if !s.form.dirty { return true }
+    let why = problem(s, s.form)
+    if why != "" {
+        say(mut s, .Warning, why)
+        return false
+    }
+    let .Some(p) = s.now.project else { return true }
+    let name = s.form.name.value.trim()
+    let text = s.form.text.text.trim()
+    let length = s.form.length.value.trim()
+    let json = match s.tab {
+        .Remake => "{\"cmd\":\"direction\",\"key\":${q(p.remake.shot_key)},\"text\":${q(text)}}"
+        .Cast => "{\"cmd\":\"save_cast\",\"id\":${q(s.cast_id)},\"tag\":${q(name)},\"kind\":${q(s.form.kind)},\"prompt\":${q(text)},\"count\":${s.form.count}}"
+        .Scenes => "{\"cmd\":\"save_scene\",\"n\":${s.scene_n},\"prompt\":${q(text)},\"seconds\":${q(length)},\"cast\":${list_json(s.form.tags)}}"
+        .Settings => {
+            // The length shown is the footage's own when there is any, so send it only when it was edited.
+            let len = if length == p.length { "" } else { ",\"length\":${q(length)}" }
+            "{\"cmd\":\"settings\",\"slug\":${q(p.slug)},\"title\":${q(name)},\"idea\":${q(text)},\"studio\":${q(s.form.studio)},\"style\":${q(s.form.style)},\"aspect\":${q(s.form.aspect)},\"fps\":${q(s.form.fps)},\"video_model\":${q(s.form.video)},\"image_model\":${q(s.form.image)},\"clip_audio\":${s.form.clip_audio}$len}"
+        }
+    }
+    s.send(move json)
+    s.form.dirty = false
+    true
+}
+
+/// Takes in one event from the worker.
+pub fn receive(mut s: State, move e: Event) {
+    match e.t {
+        "state" => {
+            let other = e.slug != s.now.slug
+            let had_remake = if s.now.project is .Some(old) { old.remake.enabled } else { false }
+            s.now = move e
+            s.ready = true
+            if other {
+                s.cast_id = ""
+                s.scene_n = 1u64
+                s.form = Form {}
+                s.link = ui.TextField {}
+                s.continuity = false
+            }
+            if s.now.project is .Some(p) {
+                if p.remake.enabled && (other || (!had_remake && !s.form.dirty)) { s.tab = .Remake }
+                if !p.remake.enabled && s.tab is .Remake { s.tab = .Cast }
+                if s.expect != "" {
+                    for c in p.cast { if std.text.eq_fold(c.tag, s.expect) {
+                        s.cast_id = c.id.clone()
+                        s.expect = ""
+                    } }
+                }
+                if !(s.cast() is .Some(_)) { s.cast_id = if p.cast.len() > 0u64 { p.cast[0u64].id.clone() } else { "" } }
+                if p.scenes.len() > 0u64 { s.scene_n = std.num.clamp(s.scene_n, 1u64, p.scenes.len()) }
+            }
+            refresh(mut s)
+        }
+        "toast" => {
+            let tone: ui.kit.ToastTone = if e.tone == "ok" { .Success } else if e.tone == "warn" { .Warning } else { .Error }
+            say(mut s, tone, e.text)
+        }
+        "status" => s.status = e.text.clone()
+        "ask" => s.asks.push(move e)
+        _ => {}
+    }
+}
+
+/// The options for a setting, as (value, label).
+pub fn options(s: State, what: Setting) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    match what {
+        .Studio => for x in s.now.studios { out.push(Choice { id: x.id.clone(), label: x.label.clone() }) }
+        .Style => for x in s.now.styles { out.push(Choice { id: x.clone(), label: x.clone() }) }
+        .Aspect => for x in s.now.aspects { out.push(Choice { id: x.clone(), label: x.clone() }) }
+        .Fps => for x in s.now.fps { out.push(Choice { id: x.clone(), label: "$x fps" }) }
+        .Video => for x in s.now.video_models { out.push(x.clone()) }
+        .Image => for x in s.now.image_models { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The options that match what was typed in the list.
+pub fn matching(s: State, what: Setting) -> Vec<Choice> {
+    let want = std.text.lower(s.filter.value.trim())
+    let out: Vec<Choice> = []
+    for x in options(s, what) { if want == "" || std.text.lower(x.label).contains(want) { out.push(x.clone()) } }
+    out
+}
+
+pub fn Form.setting(f: Form, what: Setting) -> str {
+    match what {
+        .Studio => f.studio.clone()
+        .Style => f.style.clone()
+        .Aspect => f.aspect.clone()
+        .Fps => f.fps.clone()
+        .Video => f.video.clone()
+        .Image => f.image.clone()
+    }
+}
+
+priv fn choose(mut f: Form, what: Setting, value: str, studios: [Studio]) {
+    match what {
+        .Studio => {
+            f.studio = value.clone()
+            for x in studios { if x.id == value {
+                f.style = x.style.clone()
+                f.video = x.video.clone()
+                f.image = x.image.clone()
+            } }
+        }
+        .Style => f.style = value.clone()
+        .Aspect => f.aspect = value.clone()
+        .Fps => f.fps = value.clone()
+        .Video => f.video = value.clone()
+        .Image => f.image = value.clone()
+    }
+}
+
+/// Changes the form in front: the dialog's when one is open.
+priv fn change(mut s: State, how: |mut Form| -> ()) {
+    if s.dialog is .None {
+        how(mut s.form)
+        s.form.dirty = !same(s.form, fresh_form(s))
+    } else {
+        how(mut s.fresh)
+    }
+}
+
+pub fn paste(mut s: State, text: str) {
+    change(mut s) { mut f => f.text.act(.Insert { text: text.clone() }, 60u64) }
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .Nothing => {}
+        .Poll => {}
+        .Quit => {
+            if !leave(mut s) { return }
+            if s.now.running > 0u64 && !s.quitting {
+                s.quitting = true
+                s.asks.push(Event { id: "quit", title: "Quit while work is running?", lines: ["Active jobs may still be charged. Studio can resume video remakes with saved job IDs."], yes: "Quit", danger: true })
+            } else {
+                s.quit = true
+            }
+        }
+        .Open { slug } => if slug != s.now.slug && leave(mut s) { s.send("{\"cmd\":\"select\",\"slug\":${q(slug)}}") }
+        .Show { tab } => if leave(mut s) {
+            s.tab = tab
+            s.focused = false
+            refresh(mut s)
+        }
+        .PickCast { id } => if id != s.cast_id && leave(mut s) {
+            s.cast_id = move id
+            refresh(mut s)
+        }
+        .PickScene { n } => if n != s.scene_n && leave(mut s) {
+            s.scene_n = n
+            refresh(mut s)
+        }
+        .Name { change: c } => change(mut s) { mut f => { let _ = f.name.apply_change(c) } }
+        .Length { change: c } => change(mut s) { mut f => { let _ = f.length.apply_change(c) } }
+        .Filter { change: c } => { let _ = s.filter.apply_change(c) }
+        .Link { change: c } => { let _ = s.link.apply_change(c) }
+        .ToggleContinuity => if leave(mut s) {
+            s.continuity = !s.continuity
+            s.focused = false
+        }
+        .UseLink => if s.link.value.trim() != "" && leave(mut s) {
+            s.send("{\"cmd\":\"fetch_link\",\"url\":${q(s.link.value.trim())}}")
+        }
+        .Edit { act, cols } => {
+            // Pressing starts a drag, which lasts until the button comes up.
+            if act is .Point { .. } { s.dragging = true }
+            change(mut s) { mut f => f.text.act(act.clone(), cols) }
+        }
+        .Copy { cut } => {
+            let text = if s.dialog is .None { s.form.text.selected() } else { s.fresh.text.selected() }
+            if text != "" {
+                s.copied = .Some(move text)
+                if cut { change(mut s) { mut f => f.text.act(.Insert { text: "" }, 60u64) } }
+            }
+        }
+        .Paste => s.paste = true
+        .Focus { on } => {
+            s.focused = on
+            if !on { s.dragging = false }
+        }
+        .Drag { on } => s.dragging = on
+        .Kind { kind } => change(mut s) { mut f => f.kind = kind.clone() }
+        .Count { by } => change(mut s) { mut f => f.count = std.num.clamp(f.count.to_i64() + by.to_i64(), 1, 8).to_u64() }
+        .Tag { tag } => change(mut s) { mut f =>
+            if has(f.tags, tag) {
+                let rest: Vec<str> = []
+                for x in f.tags { if !std.text.eq_fold(x, tag) { rest.push(x.clone()) } }
+                f.tags = move rest
+            } else {
+                f.tags.push(tag.clone())
+            }
+        }
+        .ClipAudio => change(mut s) { mut f => f.clip_audio = !f.clip_audio }
+        .Choose { what } => {
+            s.choosing = .Some(what)
+            s.filter = ui.TextField {}
+        }
+        .Chosen { value } => {
+            if s.choosing is .Some(what) {
+                let studios = s.now.studios.clone()
+                change(mut s) { mut f => choose(mut f, what, value, studios) }
+            }
+            s.choosing = .None
+        }
+        .New => if leave(mut s) {
+            s.dialog = .NewProject
+            s.fresh = Form { key: "new", length: field("30") }
+            if s.now.studios.len() > 0u64 {
+                let first = s.now.studios[0u64].id.clone()
+                let studios = s.now.studios.clone()
+                choose(mut s.fresh, .Studio, first, studios)
+            }
+        }
+        .NewCast => if s.now.project is .Some(_) && leave(mut s) {
+            s.dialog = .NewCast
+            s.fresh = Form { key: "newcast", kind: "Character" }
+        }
+        .Suggest => {
+            s.ideas_asked = true
+            s.send("{\"cmd\":\"ideas\",\"topic\":${q(s.fresh.text.text)},\"studio\":${q(s.fresh.studio)}}")
+        }
+        .UseIdea { at } => if at < s.now.ideas.len() {
+            let x = s.now.ideas[at].clone()
+            s.fresh.name.set(x.title)
+            s.fresh.text.act(.Key { key: .SelectAll }, 60u64)
+            s.fresh.text.act(.Insert { text: x.idea.clone() }, 60u64)
+            if has(s.now.styles, x.style) { s.fresh.style = x.style.clone() }
+        }
+        .Submit => {
+            let why = problem(s, s.fresh)
+            if why != "" {
+                say(mut s, .Warning, why)
+                return
+            }
+            let name = q(s.fresh.name.value.trim())
+            let text = q(s.fresh.text.text.trim())
+            if s.dialog is .NewProject {
+                s.send("{\"cmd\":\"create\",\"title\":$name,\"idea\":$text,\"studio\":${q(s.fresh.studio)},\"style\":${q(s.fresh.style)},\"length\":${q(s.fresh.length.value.trim())}}")
+                s.tab = .Scenes
+            } else {
+                s.send("{\"cmd\":\"add_cast\",\"tag\":$name,\"kind\":${q(s.fresh.kind)},\"prompt\":$text}")
+                s.expect = "@${s.fresh.name.value.trim().replace("@", "")}"
+                s.tab = .Cast
+            }
+            s.dialog = .None
+            s.focused = false
+        }
+        .Close => {
+            // One thing at a time, the topmost first.
+            if s.asks.len() > 0u64 {
+                update(mut s, .Answer { yes: false })
+            } else if s.choosing is .Some(_) {
+                s.choosing = .None
+            } else {
+                s.dialog = .None
+                s.focused = false
+            }
+        }
+        .Save => { let _ = leave(mut s) }
+        .Discard => {
+            s.form = fresh_form(s)
+        }
+        .Do { json } => if leave(mut s) { s.send(move json) }
+        .Undo => {
+            if s.form.dirty {
+                s.form = fresh_form(s)
+            } else {
+                s.send(command("undo"))
+            }
+        }
+        .Delete => {
+            s.form.dirty = false
+            if s.tab is .Cast {
+                if s.now.project is .Some(p) {
+                    // Move on to the neighbor.
+                    let at: u64 = 0u64
+                    for i in 0u64..p.cast.len() { if p.cast[i].id == s.cast_id { at = i } }
+                    if p.cast.len() == 0u64 { return }
+                    s.send(command_id("delete_cast", s.cast_id))
+                    if p.cast.len() > 1u64 { s.cast_id = p.cast[if at + 1u64 < p.cast.len() { at + 1u64 } else { at - 1u64 }].id.clone() }
+                }
+            } else if s.tab is .Scenes && s.scene() is .Some(x) {
+                s.send(command_n("delete_scene", x.n))
+            }
+            refresh(mut s)
+        }
+        .DeleteProject => {
+            s.form = fresh_form(s)
+            s.send("{\"cmd\":\"delete_project\",\"slug\":${q(s.now.slug)}}")
+        }
+        .AddScene => if leave(mut s) {
+            let count: u64 = if s.now.project is .Some(p) { p.scenes.len() } else { 0u64 }
+            let after = std.num.min(s.scene_n, count)
+            s.send("{\"cmd\":\"add_scene\",\"after\":$after}")
+            s.scene_n = after + 1u64
+        }
+        .MoveScene { by } => if leave(mut s) {
+            let to = s.scene_n.to_i64() + by.to_i64()
+            let count: i64 = if s.now.project is .Some(p) { p.scenes.len().to_i64() } else { 0 }
+            if to >= 1 && to <= count {
+                s.send("{\"cmd\":\"move_scene\",\"n\":${s.scene_n},\"by\":$by}")
+                s.scene_n = to.to_u64()
+            }
+        }
+        .Answer { yes } => if s.asks.len() > 0u64 {
+            let id = s.asks[0u64].id.clone()
+            s.asks.drop_front(1u64)
+            if id == "quit" {
+                s.quit = yes
+                s.quitting = false
+            } else {
+                s.send("{\"cmd\":\"answer\",\"id\":${q(id)},\"yes\":$yes}")
+            }
+        }
+        .Dismiss { id } => { let _ = s.toasts.dismiss(id) }
+    }
+}

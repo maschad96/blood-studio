@@ -1,0 +1,246 @@
+namespace app
+
+// A multi-line text editor in a fixed-width font. Every position is a byte offset into `text`, and
+// the wrapping depends only on the number of columns, so all of this works without a window.
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub from: u64
+    /// Up to the line break, or to where the next line starts when it only wrapped.
+    pub to: u64
+}
+
+struct Snap { text: str, caret: u64 }
+
+pub struct Editor {
+    pub text: str = ""
+    pub caret: u64 = 0u64
+    /// The other end of the selection. Same as `caret` when nothing is selected.
+    pub anchor: u64 = 0u64
+    /// The column that moving up and down tries to keep.
+    priv goal: Option<u64> = .None
+    priv undo: Vec<Snap> = []
+    priv redo: Vec<Snap> = []
+    /// The last change was typing, so more typing joins the same undo step.
+    priv typing: bool = false
+}
+
+pub enum Act {
+    Insert { text: str }
+    Key { key: ui.EditKey }
+    Line { down: bool, extend: bool }
+    Point { row: u64, col: u64, extend: bool }
+    Word { row: u64, col: u64 }
+}
+
+pub fn Editor.of(text: str) -> Editor { Editor { text: text.clone(), caret: text.len(), anchor: text.len() } }
+
+pub fn Editor.from(e: Editor) -> u64 { std.num.min(e.caret, e.anchor) }
+pub fn Editor.to(e: Editor) -> u64 { std.num.max(e.caret, e.anchor) }
+pub fn Editor.selected(e: Editor) -> str { e.text[e.from()..e.to()].clone() }
+
+/// Breaks after the last space that fits, or inside a word longer than a whole line.
+pub fn wrap(text: str, cols: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = text.len()
+    let from: u64 = 0u64
+    let at: u64 = 0u64
+    let used: u64 = 0u64
+    let space: u64 = 0u64
+    let limit = std.num.max(cols, 1u64)
+    while at < n {
+        let c = text.byte(at)
+        if c == 10u8 {
+            out.push(Line { from, to: at })
+            at += 1u64
+            from = at
+            space = at
+            used = 0u64
+            continue
+        }
+        let next = text.next_grapheme(at)
+        let w = std.text.grapheme_width(text[at..next].clone())
+        // Spaces may hang over the edge.
+        if used + w > limit && c != 32u8 && at > from {
+            let cut = if space > from { space } else { at }
+            out.push(Line { from, to: cut })
+            from = cut
+            space = cut
+            at = cut
+            used = 0u64
+            continue
+        }
+        used += w
+        at = next
+        if c == 32u8 { space = at }
+    }
+    out.push(Line { from, to: n })
+    out
+}
+
+pub fn width(text: str, from: u64, to: u64) -> u64 {
+    let w: u64 = 0u64
+    let at = from
+    while at < to {
+        let next = text.next_grapheme(at)
+        w += std.text.grapheme_width(text[at..next].clone())
+        at = next
+    }
+    w
+}
+
+/// The row and column of a position. Where a line wrapped, that is the start of the next one.
+pub fn place(text: str, lines: [Line], at: u64) -> (u64, u64) {
+    let row: u64 = 0u64
+    for i in 0u64..lines.len() { if lines[i].from <= at { row = i } }
+    (row, width(text, lines[row].from, std.num.min(at, lines[row].to)))
+}
+
+/// The position nearest to a column.
+pub fn offset(text: str, lines: [Line], row: u64, col: u64) -> u64 {
+    let k = std.num.min(row, lines.len() - 1u64)
+    let l = lines[k]
+    let wrapped = k + 1u64 < lines.len() && lines[k + 1u64].from == l.to
+    let at = l.from
+    let used: u64 = 0u64
+    while at < l.to {
+        let next = text.next_grapheme(at)
+        // The very end of a wrapped line belongs to the next one.
+        if wrapped && next >= l.to { break }
+        let w = std.text.grapheme_width(text[at..next].clone())
+        if used + w > col { break }
+        used += w
+        at = next
+    }
+    at
+}
+
+priv fn before(text: str, at: u64) -> u64 {
+    let last: u64 = 0u64
+    let k: u64 = 0u64
+    while k < at {
+        last = k
+        k = text.next_grapheme(k)
+    }
+    last
+}
+
+priv fn is_word(c: u8) -> bool { c >= 128u8 || c == 95u8 || c == 64u8 || std.text.is_ascii_alnum(c) }
+
+priv fn word_left(text: str, at: u64) -> u64 {
+    let k = at
+    while k > 0u64 && !is_word(text.byte(k - 1u64)) { k -= 1u64 }
+    while k > 0u64 && is_word(text.byte(k - 1u64)) { k -= 1u64 }
+    k
+}
+
+priv fn word_right(text: str, at: u64) -> u64 {
+    let k = at
+    while k < text.len() && !is_word(text.byte(k)) { k += 1u64 }
+    while k < text.len() && is_word(text.byte(k)) { k += 1u64 }
+    k
+}
+
+priv fn Editor.go(mut e: Editor, to: u64, extend: bool) {
+    e.caret = to
+    if !extend { e.anchor = to }
+    e.goal = .None
+    e.typing = false
+}
+
+priv fn Editor.splice(mut e: Editor, from: u64, to: u64, with: str, typing: bool) {
+    if from == to && with == "" { return }
+    if !(typing && e.typing) { e.undo.push(Snap { text: e.text.clone(), caret: e.caret }) }
+    e.redo = []
+    let next = "${e.text[0u64..from]}$with${e.text[to..e.text.len()]}"
+    e.text = move next
+    e.go(from + with.len(), false)
+    e.typing = typing
+}
+
+/// Where a movement key would go.
+priv fn Editor.target(e: Editor, unit: ui.CaretUnit, right: bool, cols: u64) -> u64 {
+    let n = e.text.len()
+    match unit {
+        .Grapheme => if right { if e.caret < n { e.text.next_grapheme(e.caret) } else { n } } else { before(e.text, e.caret) }
+        .Word => if right { word_right(e.text, e.caret) } else { word_left(e.text, e.caret) }
+        _ => {
+            let lines = wrap(e.text, cols)
+            let (row, _) = place(e.text, lines, e.caret)
+            if right { offset(e.text, lines, row, std.u64.MAX) } else { lines[row].from }
+        }
+    }
+}
+
+/// Applies one action. Copy, cut and paste need the clipboard, so the caller handles those.
+pub fn Editor.act(mut e: Editor, move a: Act, cols: u64) {
+    match move a {
+        .Insert { text } => {
+            let clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+            let typing = clean.len() < 5u64 && clean != "\n" && e.from() == e.to()
+            let (from, to) = (e.from(), e.to())
+            e.splice(from, to, clean, typing)
+        }
+        .Point { row, col, extend } => {
+            let at = offset(e.text, wrap(e.text, cols), row, col)
+            e.go(at, extend)
+        }
+        .Word { row, col } => {
+            let at = offset(e.text, wrap(e.text, cols), row, col)
+            let end = at
+            while end < e.text.len() && is_word(e.text.byte(end)) { end += 1u64 }
+            let start = at
+            while start > 0u64 && is_word(e.text.byte(start - 1u64)) { start -= 1u64 }
+            e.go(start, false)
+            e.go(end, true)
+        }
+        .Line { down, extend } => {
+            let lines = wrap(e.text, cols)
+            let (row, col) = place(e.text, lines, e.caret)
+            let want = e.goal ?? col
+            let to = if down {
+                if row + 1u64 >= lines.len() { e.text.len() } else { offset(e.text, lines, row + 1u64, want) }
+            } else {
+                if row == 0u64 { 0u64 } else { offset(e.text, lines, row - 1u64, want) }
+            }
+            e.go(to, extend)
+            e.goal = .Some(want)
+        }
+        .Key { key } => match key {
+            .Move { unit, right, extend } => {
+                let grapheme = unit is .Grapheme
+                // An arrow key first lets go of a selection.
+                let to = if !extend && grapheme && e.from() != e.to() { if right { e.to() } else { e.from() } } else { e.target(unit, right, cols) }
+                e.go(to, extend)
+            }
+            .Delete { unit, right } => {
+                let (from, to) = (e.from(), e.to())
+                if from != to {
+                    e.splice(from, to, "", false)
+                } else {
+                    let other = e.target(unit, right, cols)
+                    let at = e.caret
+                    e.splice(std.num.min(at, other), std.num.max(at, other), "", false)
+                }
+            }
+            .SelectAll => {
+                e.go(0u64, false)
+                let n = e.text.len()
+                e.go(n, true)
+            }
+            .Undo => if e.undo.len() > 0u64 {
+                let old = e.undo.pop() ?? Snap { text: "", caret: 0u64 }
+                e.redo.push(Snap { text: e.text.clone(), caret: e.caret })
+                e.text = old.text.clone()
+                e.go(old.caret, false)
+            }
+            .Redo => if e.redo.len() > 0u64 {
+                let old = e.redo.pop() ?? Snap { text: "", caret: 0u64 }
+                e.undo.push(Snap { text: e.text.clone(), caret: e.caret })
+                e.text = old.text.clone()
+                e.go(old.caret, false)
+            }
+            _ => {}
+        }
+    }
+}
